@@ -83,7 +83,7 @@ class WebRegFlowTests(unittest.TestCase):
     def test_b2_finishes_after_enter_without_waiting_for_page_classifier(self):
         browser = [node("https://www.google.com/", 35,
                         kind="android.widget.EditText")]
-        with patch("amazon_android.web_reg_flow._snapshot", return_value=browser), \
+        with patch("amazon_android.web_reg_flow._visual", return_value=browser), \
              patch("amazon_android.web_reg_flow._tap"), \
              patch("amazon_android.web_reg_flow.type_characters"), \
              patch("amazon_android.web_reg_flow.cloud_adb") as adb, \
@@ -91,6 +91,58 @@ class WebRegFlowTests(unittest.TestCase):
             self.steps[1].action(self.job, AttemptDeadline(90), self.stop)
         wait_page.assert_not_called()
         self.assertEqual(adb.call_args.args[-1], "KEYCODE_ENTER")
+
+    def test_b2_uses_top_url_not_google_sign_in_email_field(self):
+        browser = [node("https://accounts.google.com/v3/signin/iden", 18),
+                   node("Email or phone", 310, kind="android.widget.EditText"),
+                   node("Sign in", 171)]
+        with patch("amazon_android.web_reg_flow._visual", return_value=browser), \
+             patch("amazon_android.web_reg_flow._tap") as tap, \
+             patch("amazon_android.web_reg_flow.type_characters") as typing, \
+             patch("amazon_android.web_reg_flow.cloud_adb"):
+            self.steps[1].action(self.job, AttemptDeadline(90), self.stop)
+        self.assertIn("accounts.google.com", tap.call_args.args[1]["text"])
+        self.assertEqual(typing.call_args.args[1], "amazon.com")
+
+    def test_b2_selects_entire_address_before_typing(self):
+        browser = [node("https://accounts.google.com/v3/signin/iden", 18)]
+        cleared = [node("Search or type URL", 18,
+                        kind="android.widget.EditText")]
+        with patch("amazon_android.web_reg_flow._visual",
+                   side_effect=[browser, cleared]), \
+             patch("amazon_android.web_reg_flow._tap"), \
+             patch("amazon_android.web_reg_flow.type_characters"), \
+             patch("amazon_android.web_reg_flow.cloud_adb",
+                   return_value=SimpleNamespace(returncode=0)) as adb:
+            self.steps[1].action(self.job, AttemptDeadline(90), self.stop)
+        self.assertEqual(adb.call_args_list[0].args[2:],
+                         ("input", "keycombination", "CTRL_LEFT", "A"))
+        self.assertFalse(any("input_text" in call.kwargs for call in adb.call_args_list))
+
+    def test_b2_clears_long_url_when_select_all_is_unsupported(self):
+        browser = [node("https://accounts.google.com/v3/signin/iden", 18)]
+        with patch("amazon_android.web_reg_flow._visual", return_value=browser), \
+             patch("amazon_android.web_reg_flow._tap"), \
+             patch("amazon_android.web_reg_flow.type_characters"), \
+             patch("amazon_android.web_reg_flow.cloud_adb",
+                   side_effect=[SimpleNamespace(returncode=1),
+                                SimpleNamespace(returncode=0),
+                                SimpleNamespace(returncode=0)]) as adb:
+            self.steps[1].action(self.job, AttemptDeadline(90), self.stop)
+        self.assertGreaterEqual(adb.call_args_list[1].kwargs["input_text"].count(
+            "KEYCODE_DEL"), 256)
+
+    def test_b3_never_taps_google_sign_in_when_url_only_says_amazon(self):
+        pending = [node("amazon.com", 18), node("Google", 80),
+                   node("Sign in", 171)]
+        with patch("amazon_android.web_reg_flow._snapshot", return_value=pending), \
+             patch("amazon_android.web_reg_flow._visual", return_value=pending), \
+             patch("amazon_android.web_reg_flow.time.monotonic",
+                   side_effect=[0, 1, 51]), \
+             patch("amazon_android.web_reg_flow._tap") as tap:
+            with self.assertRaises(WebStepBlocked):
+                self.steps[2].action(self.job, AttemptDeadline(90), self.stop)
+        tap.assert_not_called()
 
     def test_b3_taps_visible_amazon_sign_in_without_next_page_condition(self):
         browser = [node("https://www.google.com/", 35)]

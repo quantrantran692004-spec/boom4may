@@ -88,6 +88,17 @@ def _find(nodes, label):
     return found[0] if found else None
 
 
+def _address_bar(nodes):
+    """Find the browser URL field at the top, never a page's sign-in field."""
+    top = [node for node in nodes if _visible(node) and _box(node)[1] < 110]
+    urls = [node for node in top if _text(node).casefold().startswith(
+        ("https://", "http://", "www."))]
+    if urls:
+        return min(urls, key=lambda node: _box(node)[1])
+    fields = [node for node in top if "edittext" in node.get("class", "").casefold()]
+    return min(fields, key=lambda node: _box(node)[1]) if fields else None
+
+
 def _field(nodes, label):
     heading = _find(nodes, label)
     fields = [node for node in nodes if _visible(node) and
@@ -287,25 +298,30 @@ def build_web_reg_steps(phone, state, on_otp=lambda _code: None,
                    "Browser", seconds=35)
 
     def b2(job, deadline, stop):
-        nodes = _snapshot(phone, stop)
+        nodes = _visual(phone, stop)
         if _page(nodes) in {"AMAZON_HOME", "PHONE", "PHONE_FILLED", "NEW",
                             "NAME", "NAME_FILLED", "OTP", "OTP_FILLED"}:
             return
-        if _page(nodes) != "BROWSER":
-            raise WebStepBlocked("Chưa thấy thanh địa chỉ Browser")
-        address = next((node for node in nodes if _visible(node) and
-                        "edittext" in node.get("class", "").casefold() and
-                        _box(node)[1] < 110), None)
+        address = _address_bar(nodes)
         if address is None:
-            address = next((node for node in nodes if _visible(node) and
-                            "www.google.com" in _text(node).casefold()), None)
+            address = _address_bar(_native(phone))
         if address is None:
             raise WebStepBlocked("Chưa thấy thanh địa chỉ Browser")
         _tap(phone, address)
         current = _text(address)
-        if current:
-            commands = "input keyevent KEYCODE_MOVE_END\n" + "input keyevent KEYCODE_DEL\n" * len(current)
-            cloud_adb(phone, "shell", input_text=commands, timeout=12)
+        selected = cloud_adb(phone, "shell", "input", "keycombination",
+                             "CTRL_LEFT", "A", timeout=6, check=False)
+        if selected.returncode == 0:
+            cloud_adb(phone, "shell", "input", "keyevent", "KEYCODE_DEL", timeout=6)
+        # OCR sees only the visible prefix of a long URL. If Select All was
+        # unsupported or the URL is still visible, clear a bounded long URL.
+        remaining = _address_bar(_visual(phone, stop))
+        if selected.returncode or (remaining is not None and _text(remaining).casefold().startswith(
+                ("https://", "http://", "www."))):
+            deletes = min(512, max(256, len(current) + 256))
+            commands = ("input keyevent KEYCODE_MOVE_END\n" +
+                        "input keyevent KEYCODE_DEL\n" * deletes)
+            cloud_adb(phone, "shell", input_text=commands, timeout=45)
         type_characters(phone, "amazon.com", AttemptDeadline(90), stop,
                         key_delay=_KEY_DELAY)
         if stop.wait(.35):
@@ -322,18 +338,14 @@ def build_web_reg_steps(phone, state, on_otp=lambda _code: None,
                                 "NAME_FILLED", "OTP", "OTP_FILLED"}:
                 return
             sign_in = _find(nodes, "Sign in")
-            amazon = any("search amazon" in _text(node).casefold() or
-                         "amazon.com" in _text(node).casefold()
-                         for node in nodes if _visible(node))
+            amazon = _find(nodes, "Search Amazon") is not None
             if sign_in is None or not amazon:
                 nodes = _visual(phone, stop)
                 if _page(nodes) in {"PHONE", "PHONE_FILLED", "NEW", "NAME",
                                     "NAME_FILLED", "OTP", "OTP_FILLED"}:
                     return
                 sign_in = _find(nodes, "Sign in")
-                amazon = any("search amazon" in _text(node).casefold() or
-                             "amazon.com" in _text(node).casefold()
-                             for node in nodes if _visible(node))
+                amazon = _find(nodes, "Search Amazon") is not None
             if sign_in is not None and amazon:
                 _tap(phone, sign_in)
                 return
