@@ -19,7 +19,8 @@ from .settings import REG_BY_WEB
 from .swarmote_desktop import (
     ProfileCreateNotSubmitted, ProfileManagerWindowError, ProfileNotFound,
     ProxyTestFailed, ProfileStartNotSubmitted,
-    ProxyConfig, create_profile, install_amazon, ensure_manager_ready,
+    ProxyConfig, close_prior_profile_form, create_profile, install_amazon,
+    ensure_manager_ready,
     open_adb_shell, profile_status, show_apps, collapse_apps_panel,
     start_profile, visible_profile_names,
 )
@@ -310,14 +311,20 @@ def run_batch(jobs: list[RunJob], registry: ProfileRegistry,
     creation_blocked = False
     slot_warning_sent = False
     start_retry_since: dict[str, float] = {}
-    try:
-        visible_names = visible_profile_names()
-    except ToolError:
+    with _profile_creation_lock:
         def startup_progress(message):
             for job in jobs:
                 emit(job.index, message, "running", None)
-        ensure_manager_ready(stop=stop, progress=startup_progress)
-        visible_names = visible_profile_names()
+        try:
+            close_prior_profile_form(stop=stop)
+        except ProfileManagerWindowError:
+            ensure_manager_ready(stop=stop, progress=startup_progress)
+        try:
+            visible_names = visible_profile_names()
+        except ToolError:
+            ensure_manager_ready(stop=stop, progress=startup_progress)
+            close_prior_profile_form(stop=stop)
+            visible_names = visible_profile_names()
     proxy_fallbacks = deque(next((job.proxy_fallbacks for job in jobs
                                   if job.proxy_fallbacks), ()))
 

@@ -8,7 +8,8 @@ from amazon_android.core import ToolError
 from amazon_android.swarmote_desktop import (
     ProfileCreateNotSubmitted, ProfileCountryUnknown, ProfileNotFound,
     ProxyConfig, ProxyTestFailed,
-    _activate_manager, _create_profile_form, _open_profiles, profile_status, visible_profile_names,
+    _activate_manager, _create_profile_form, _open_profiles,
+    close_prior_profile_form, profile_status, visible_profile_names,
 )
 
 
@@ -148,6 +149,67 @@ class ProfilesNavigationTests(unittest.TestCase):
             result = _create_profile_form("q4", ProxyConfig("socks5", "proxy.example", 1001))
         self.assertTrue(result["created"])
         self.assertEqual(calls, ["Cancel", "New Profile", "Test Proxy", "Create"])
+
+    def test_retry_waits_for_old_form_to_close_before_reopening(self):
+        window = object()
+        state = {"form": "old", "closing_reads": None, "result": "Test Failed"}
+        calls = []
+
+        def descendants(_window):
+            if state["closing_reads"] is not None:
+                if state["closing_reads"] == 0:
+                    state["form"] = "closed"
+                    state["closing_reads"] = None
+                else:
+                    state["closing_reads"] -= 1
+            if state["form"] == "closed":
+                return [control("New Profile", "Button")]
+            result = [control("Create", "Button"), control("Single Create", "RadioButton"),
+                      control("Profile Name", "Edit"), control("ip/Host", "Edit")]
+            if state["result"]:
+                result.extend([control(state["result"], "Text"),
+                               control("Country", "Text"),
+                               control("United States (US)", "Text")])
+            return result
+
+        def invoke(_window, label):
+            calls.append(label)
+            if label == "Cancel":
+                state["closing_reads"] = 2
+            elif label == "New Profile":
+                state["form"] = "new"
+                state["result"] = ""
+            elif label == "Test Proxy":
+                state["result"] = "Test Passed"
+
+        def select(_window, _label):
+            if state["form"] != "new":
+                raise ToolError("Form proxy cũ chưa đóng")
+
+        with patch("amazon_android.swarmote_desktop._main_window", return_value=window), \
+             patch("amazon_android.swarmote_desktop._descendants", side_effect=descendants), \
+             patch("amazon_android.swarmote_desktop._open_profiles"), \
+             patch("amazon_android.swarmote_desktop._activate_manager"), \
+             patch("amazon_android.swarmote_desktop._invoke", side_effect=invoke), \
+             patch("amazon_android.swarmote_desktop._wait_for"), \
+             patch("amazon_android.swarmote_desktop._select_radio", side_effect=select), \
+             patch("amazon_android.swarmote_desktop._set_value"), \
+             patch("amazon_android.swarmote_desktop.time.sleep"):
+            result = _create_profile_form("q4", ProxyConfig("socks5", "proxy.example", 1001))
+        self.assertTrue(result["created"])
+        self.assertEqual(calls, ["Cancel", "New Profile", "Test Proxy", "Create"])
+
+    def test_retry_discards_form_even_when_old_proxy_result_is_pending(self):
+        window = object()
+        with patch("amazon_android.swarmote_desktop._main_window", return_value=window), \
+             patch("amazon_android.swarmote_desktop._profile_form_open",
+                   side_effect=(True, True, False)), \
+             patch("amazon_android.swarmote_desktop._activate_manager"), \
+             patch("amazon_android.swarmote_desktop._invoke") as invoke, \
+             patch("amazon_android.swarmote_desktop._wait_for"), \
+             patch("amazon_android.swarmote_desktop.time.sleep"):
+            self.assertTrue(close_prior_profile_form())
+        invoke.assert_called_once_with(window, "Cancel")
 
     def test_passed_proxy_outside_us_or_without_country_never_creates(self):
         for country in ("Canada (CA)", None):

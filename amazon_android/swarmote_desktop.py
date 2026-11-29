@@ -420,6 +420,30 @@ def _proxy_test_country(controls) -> str | None:
     return values[0] if len(distinct) == 1 else None
 
 
+def _close_prior_profile_form(window, *, stop=None) -> bool:
+    """Discard any prior form before testing a new proxy."""
+    if not _profile_form_open(window):
+        return False
+    _check_stop(stop)
+    _activate_manager(window)
+    _invoke(window, "Cancel")
+    close_deadline = time.monotonic() + 8
+    while time.monotonic() < close_deadline:
+        _check_stop(stop)
+        if not _profile_form_open(window):
+            break
+        _pause(0.2, stop)
+    else:
+        raise ToolError("Swarmote chưa đóng form proxy cũ sau Cancel; chưa tạo Profile")
+    _wait_for(window, "New Profile", "Button", seconds=8, stop=stop)
+    return True
+
+
+def close_prior_profile_form(*, stop=None) -> bool:
+    """Prepare the shared manager before a batch or retry reads Profiles."""
+    return _close_prior_profile_form(_main_window(), stop=stop)
+
+
 def _create_profile_form(name: str, proxy: ProxyConfig, window=None, *, stop=None) -> dict:
     # The optional hidden mode can keep the form hidden between Chromium button
     # invocations. Each button still needs a brief visible foreground activation.
@@ -443,15 +467,9 @@ def _create_profile_form(name: str, proxy: ProxyConfig, window=None, *, stop=Non
         if any(x.element_info.name == name.strip() and x.element_info.control_type == "DataItem"
                for x in _descendants(window)):
             raise ToolError("Profile cùng tên đã tồn tại trong danh sách Swarmote; không tạo lại")
-        if _profile_form_open(window) and any(
-                item.element_info.name in {"Test Passed", "Test Failed"}
-                for item in _descendants(window)):
-            # A previous proxy test can leave its result visible on this form.
-            # Reusing it would mistake that result for the next proxy's test.
-            _activate_manager(window)
-            _invoke(window, "Cancel")
-            _wait_for(window, "New Profile", "Button")
-        if not _profile_form_open(window):
+        # A prior test may still return after its wait timed out; start fresh.
+        reopen_after_cancel = _close_prior_profile_form(window, stop=stop)
+        if reopen_after_cancel or not _profile_form_open(window):
             _open_profiles(window)
             _activate_manager(window)
             _invoke(window, "New Profile")

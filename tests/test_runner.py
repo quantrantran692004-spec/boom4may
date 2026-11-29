@@ -83,6 +83,7 @@ class RunnerTests(unittest.TestCase):
             return create_result(name) if create_result else None
 
         with patch("amazon_android.runner.profile_status", self.status), \
+             patch("amazon_android.runner.close_prior_profile_form"), \
              patch("amazon_android.runner.visible_profile_names",
                    side_effect=lambda: set(self.existing)), \
              patch("amazon_android.runner.create_profile", side_effect=create), \

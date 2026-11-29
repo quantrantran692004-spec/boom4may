@@ -97,6 +97,25 @@ class StopResetTests(unittest.TestCase):
         create.assert_called_once_with(0)
         launch.assert_not_called()
 
+    def test_creation_retry_startup_error_releases_row_for_continue(self):
+        w = self.window()
+        job = RunJob(0, 'batch', Mock())
+        w.jobs = {0: job}
+        w.registry = Mock()
+        w.registry.get.return_value = {'state': 'ERROR', 'stage': 'RESERVED'}
+        events = queue.Queue()
+        context = {'registry': w.registry, 'events': events, 'stop': w.cancel,
+                   'serials': w.phone_serials, 'opened': w.menu_opened_at,
+                   'group': 1, 'hide': False, 'phone_stops': {},
+                   'manual_slots': set(), 'manual_override': True,
+                   'mode': 'create', 'final_index': -2}
+        with patch('amazon_android.desktop.run_batch',
+                   side_effect=ToolError('Swarmote chưa mở danh sách Profiles')):
+            w._run([job], context)
+        queued = list(events.queue)
+        self.assertTrue(any(index == 0 and state == 'error'
+                            for index, _message, state, _name in queued))
+
     def test_uncreated_profile_continue_restarts_creation_when_batch_idle(self):
         w = self.window()
         w.running = False

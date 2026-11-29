@@ -2471,6 +2471,16 @@ class Window:
         except Exception as exc:
             message = f"Mẻ dừng do lỗi: {exc}"
             final_state = "error"
+            if context.get("final_index") == -2 and len(jobs) == 1:
+                job = jobs[0]
+                item = context["registry"].get(job.batch_id, job.index)
+                row_state = ("stopped" if context["stop"].is_set() else
+                             "uncertain" if item and item.get("state") == "UNCERTAIN" else
+                             "error")
+                context["events"].put((
+                    job.index,
+                    f"Không tạo lại được Profile: {exc}",
+                    row_state, None))
         finally:
             if initialized:
                 pythoncom.CoUninitialize()
