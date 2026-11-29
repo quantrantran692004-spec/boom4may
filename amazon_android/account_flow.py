@@ -454,11 +454,13 @@ def _visual_form_button(phone: CloudPhone, nodes: list[dict[str, str]], label: s
 
 
 def _form_action(phone: CloudPhone, nodes: list[dict[str, str]], label: str,
-                 field: dict[str, str], deadline: AttemptDeadline) -> dict[str, str]:
+                 field: dict[str, str], deadline: AttemptDeadline, *,
+                 min_coverage: float = 0.75) -> dict[str, str]:
     try:
         return _button(nodes, label, below=field)
     except _ActionNotResolved:
-        return _visual_form_button(phone, nodes, label, field, deadline)
+        return _visual_form_button(phone, nodes, label, field, deadline,
+                                   min_coverage=min_coverage)
 
 
 def _wait_screen(phone: CloudPhone, expected: set[str],
@@ -1607,7 +1609,8 @@ def build_common_steps(phone: CloudPhone,
         if not state.create_pressed:
             _check_summary(nodes, job)
             field = _field(nodes, OTP_FIELD)
-            button = _form_action(phone, nodes, "Create your Amazon account", field, deadline)
+            button = _form_action(phone, nodes, "Create your Amazon account", field,
+                                  deadline, min_coverage=0.5)
             _bounds(button)
             state.create_pressed = True
             try:

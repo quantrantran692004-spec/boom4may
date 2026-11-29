@@ -232,8 +232,8 @@ def build_tail_steps(phone: CloudPhone, state: RegistrationState) -> tuple[PostM
     """Open Browse at b12, then make three distinct random navigation visits."""
     def visit_seconds(number):
         if number == 15:
-            return 40.0 if state.flow_mode == 'create' else 10.0
-        return 16.0 if state.flow_mode == 'create' else 1.0
+            return 50.0 if state.flow_mode == 'create' else 12.0
+        return 20.0 if state.flow_mode == 'create' else 6.0
 
     def read_menu(number, deadline, stop):
         started = state.tail_menu_wait_started.setdefault(number, time.monotonic())
@@ -261,14 +261,14 @@ def build_tail_steps(phone: CloudPhone, state: RegistrationState) -> tuple[PostM
 
     def view(number, deadline, stop, seconds=None):
         if seconds is not None:
-            state.tail_view_until[number] = time.monotonic() + seconds
+            initial = seconds / 2 if number in TAIL_NUMBERS else seconds
+            state.tail_view_until[number] = time.monotonic() + initial
         until = state.tail_view_until.get(number)
         if until is None:
             return False
         if number in TAIL_NUMBERS:
             if number not in state.tail_viewed:
-                duration = visit_seconds(number)
-                wait_until(until - duration / 2, deadline, stop)
+                wait_until(until, deadline, stop)
                 state.tail_viewed.add(number)
             return True
         wait_until(until, deadline, stop)
@@ -291,27 +291,39 @@ def build_tail_steps(phone: CloudPhone, state: RegistrationState) -> tuple[PostM
         if screen(nodes) in {'SMS', 'WHATSAPP', 'CREATE_FORM', 'NEW_ACCOUNT',
                              'IDENTIFIER', 'COUNTRY'}:
             raise ToolError(f'b{number}: gặp form tài khoản sau khi mở thẻ con; giữ máy này')
+        if number not in state.tail_page_scrolled:
+            state.tail_scroll_at.setdefault(number, time.monotonic() + 4.0)
         if screen(nodes) == 'MENU':
             if number not in state.tail_page_scrolled:
+                wait_until(state.tail_scroll_at[number], deadline, stop)
                 if not amazon_is_foreground(phone, timeout=3, adb=cloud_adb):
                     raise ToolError(f'b{number}: Amazon chưa ở phía trước; giữ máy này')
                 _scroll_up(phone, [], deadline, browsing=True)
+                state.tail_view_until[number] = time.monotonic() + visit_seconds(number) / 2
                 state.tail_page_scrolled.add(number)
+                state.tail_scroll_at.pop(number, None)
             wait_until(state.tail_view_until.get(number, time.monotonic()), deadline, stop)
             state.tail_view_until.pop(number, None)
             state.tail_completed.add(number)
             return
-        if not amazon_is_foreground(phone, timeout=3, adb=cloud_adb):
-            raise ToolError(f'b{number}: Amazon chưa ở phía trước; giữ máy này')
         if number not in state.tail_page_scrolled and number not in state.tail_back_sent:
+            wait_until(state.tail_scroll_at[number], deadline, stop)
+            if not amazon_is_foreground(phone, timeout=3, adb=cloud_adb):
+                raise ToolError(f'b{number}: Amazon chưa ở phía trước; giữ máy này')
             deadline.recovering(f'b{number}a: trang con đã mở · cuộn một lượt')
             _scroll_up(phone, [], deadline, browsing=True)
+            state.tail_view_until[number] = time.monotonic() + visit_seconds(number) / 2
             state.tail_page_scrolled.add(number)
+            state.tail_scroll_at.pop(number, None)
+        elif not amazon_is_foreground(phone, timeout=3, adb=cloud_adb):
+            raise ToolError(f'b{number}: Amazon chưa ở phía trước; giữ máy này')
         wait_until(state.tail_view_until.get(number, time.monotonic()), deadline, stop)
         state.tail_view_until.pop(number, None)
         if number not in state.tail_back_sent:
             if stop.is_set():
                 raise ToolError('Đã dừng máy này')
+            if not amazon_is_foreground(phone, timeout=3, adb=cloud_adb):
+                raise ToolError(f'b{number}: Amazon chưa ở phía trước; giữ máy này')
             deadline.recovering(f'b{number}c: Back khỏi trang con')
             cloud_adb(phone, 'shell', 'input', 'keyevent', 'KEYCODE_BACK', timeout=4)
             state.tail_back_sent.add(number)
@@ -419,17 +431,39 @@ def build_random_steps(phone: CloudPhone, on_otp,
 
     def finish_view(number):
         state.prefix_view_until.pop(number, None)
+        state.prefix_view_seconds.pop(number, None)
         state.prefix_scroll_at.pop(number, None)
+        state.prefix_page_observed.discard(number)
         state.prefix_completed.add(number)
 
     def browse_view(number, deadline, stop):
+        if number not in state.prefix_page_observed:
+            observed_nodes = _prefix_nodes(phone, deadline, stop)
+            if screen(observed_nodes) in {'SMS', 'WHATSAPP', 'IDENTIFIER',
+                                          'COUNTRY', 'NEW_ACCOUNT', 'CREATE_FORM'}:
+                raise _PrefixRecoveryStop('B1–b3 đã tới form tài khoản; dừng riêng để kiểm tra')
+            if not amazon_is_foreground(phone, timeout=3, adb=cloud_adb):
+                raise _PrefixRecoveryStop('Amazon chưa ở phía trước sau cú bấm ngẫu nhiên')
+            observed = time.monotonic()
+            duration = state.prefix_view_seconds[number]
+            if number in (1, 2):
+                state.prefix_scroll_at[number] = observed + 4.0
+                state.prefix_view_until[number] = observed + duration
+            else:
+                state.prefix_view_until[number] = observed + duration
+            state.prefix_page_observed.add(number)
         until = state.prefix_view_until[number]
         if number in (1, 2) and number not in state.prefix_view_scrolled:
-            wait_until(state.prefix_scroll_at.get(number, until), deadline, stop)
+            scroll_at = state.prefix_scroll_at.get(number, until)
+            post_scroll_seconds = max(0, until - scroll_at)
+            wait_until(scroll_at, deadline, stop)
+            if not amazon_is_foreground(phone, timeout=3, adb=cloud_adb):
+                raise _PrefixRecoveryStop('Amazon chưa ở phía trước trước cú cuộn ngẫu nhiên')
             width, height = _size(phone, deadline)
             scroll_view(phone, width, height, deadline, stop, number, cloud_adb)
+            state.prefix_view_until[number] = time.monotonic() + post_scroll_seconds
             state.prefix_view_scrolled.add(number)
-        wait_until(until, deadline, stop)
+        wait_until(state.prefix_view_until[number], deadline, stop)
         finish_view(number)
 
     def browse(number: int):
@@ -488,11 +522,12 @@ def build_random_steps(phone: CloudPhone, on_otp,
                     continue
                 state.prefix_choices[number] = point
                 deadline.recovering(f"b{number}: đã bấm vị trí danh mục ngẫu nhiên")
-                view_seconds = 3 + secrets.randbelow(3)
+                view_seconds = 8 + secrets.randbelow(3)
                 started = time.monotonic()
                 state.prefix_view_until[number] = started + view_seconds
+                state.prefix_view_seconds[number] = view_seconds
                 if number in (1, 2):
-                    state.prefix_scroll_at[number] = started + 2.0
+                    state.prefix_scroll_at[number] = started + 4.0
                 browse_view(number, deadline, stop)
                 return
             raise RecoverableStepError(

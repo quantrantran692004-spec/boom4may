@@ -1,7 +1,8 @@
-import threading
-import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from subprocess import TimeoutExpired
+import threading
+import unittest
 from unittest.mock import patch
 
 from PIL import Image, ImageDraw
@@ -1401,8 +1402,30 @@ class Q1FlowTests(unittest.TestCase):
             create(self.job, self.deadline, self.stop)
             create(self.job, self.deadline, self.stop)
         visual.assert_called_once_with(self.phone, sms, "Create your Amazon account", otp,
-                                      self.deadline)
+                                      self.deadline, min_coverage=0.5)
         tap.assert_called_once_with(self.phone, button, self.deadline)
+
+    def test_create_finds_yellow_button_in_reference_sms_image_when_label_is_hidden(self):
+        from amazon_android.post_menu import RegistrationState
+
+        state = RegistrationState(flow_mode="create")
+        finish = build_common_steps(self.phone, lambda _: None,
+                                    registration=state)[-1].action
+        field = node("222222", kind="android.widget.EditText",
+                     bounds="[36,259][348,309]")
+        sms = [node("Verify mobile number"), node("Enter security code"),
+               node(self.job.account.phone), field]
+        image = (Path(__file__).resolve().parents[1] /
+                 "flow_images/q1/09_sms_otp.png").read_bytes()
+        with patch("amazon_android.account_flow._registration_nodes",
+                   return_value=sms), \
+             patch("amazon_android.account_flow.cloud_screenshot",
+                   return_value=image), \
+             patch("amazon_android.account_flow._tap_for_transition") as tap, \
+             patch("amazon_android.account_flow._wait_after_sms", return_value=True):
+            finish(self.job, self.deadline, self.stop)
+        self.assertEqual(tap.call_args.args[1]["bounds"], "[36,318][348,359]")
+        self.assertTrue(state.create_pressed)
 
 
 if __name__ == "__main__":

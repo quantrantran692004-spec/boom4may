@@ -22,6 +22,8 @@ dưới mô tả bản trước; các máy khác không đổi b1–b3. Tiến t
 
 ## Phần dùng chung đã được hướng dẫn
 
+**Nhịp ngẫu nhiên cập nhật 29/11/2026:** Trong factory chung q1–q12, b1/b2 đọc màn sau cú bấm rồi chờ 4 giây mới cuộn, xem thêm 4–6 giây từ cú cuộn; b3 đọc màn rồi xem 8–10 giây, không cuộn. B13/b14 Tạo chờ 10 giây trước và 10 giây sau cuộn, Đăng nhập 3+3 giây; b15 Tạo 25+25, Đăng nhập 6+6 giây. B13–b15 đọc lại trang rồi chờ thêm 4 giây trước cú cuộn; Back chỉ sau khoảng xem tính từ cú cuộn. Dừng/Tiếp tục giữ phần chờ và không gửi lại thao tác. Các mốc 3–5/16/40 giây bên dưới là lịch sử trước cập nhật; mã/test mô phỏng chưa chứng minh nhịp trên Swarmote thật hoặc phiên GUI đang mở.
+
 Ô SĐT ở b4a/b5, ô tên ở b9 và ô OTP ở b11a/b11 nay có cùng đường dự phòng khi cú chạm không lấy được focus: đọc lại màn và ô, tìm lại bounds rồi thử tối đa ba cú chạm; chỉ gõ sau khi có bằng chứng focus hoặc bàn phím hiện. Nội dung đã nhập được đối chiếu trước khi gõ tiếp. Ngày 26/11/2026, b8 vẫn chờ form tên tải xong nhưng đưa kết quả đọc sang b9, tránh đọc trùng ngay trước khi nhập tên. Đã qua test mô phỏng, chưa thử Swarmote thật.
 
 Menu ba gạch có hai bố cục đã biết. Với menu dạng thẻ, q1–q6 chạy phần đầu riêng. Với menu dạng danh sách, sau khi nhận diện qua cây UI Android, tool bấm Home, chỉ xem 2–5 giây, trở lại menu và tiếp tục b4 Sign In; quy tắc này dùng cho mọi máy đã được nối sau menu. Xem [MENU_ROUTING.md](MENU_ROUTING.md). Chưa thử nhánh mới trên máy thật.
