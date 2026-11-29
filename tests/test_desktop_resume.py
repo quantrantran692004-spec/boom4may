@@ -45,7 +45,7 @@ class DesktopResumeTests(unittest.TestCase):
         self.assertEqual(events.get_nowait()[2], "web_connected")
         self.assertTrue(resume.called)
 
-    def test_web_connection_builds_nine_browser_steps(self):
+    def test_web_connection_builds_browse_before_sign_in(self):
         window = Window.__new__(Window)
         window.settings = AppSettings(account_flow_mode=REG_BY_WEB)
         window.registry = Mock(get=Mock(return_value={"flow_mode": REG_BY_WEB,
@@ -68,7 +68,8 @@ class DesktopResumeTests(unittest.TestCase):
         with patch("amazon_android.desktop.threading.Thread") as thread:
             window._start_post_menu(0, web_connected=True)
         self.assertEqual(window.post_menu_sessions[0].registration.flow_mode, REG_BY_WEB)
-        self.assertEqual(len(window.post_menu_steps[0]), 9)
+        self.assertEqual([s.name.split()[0] for s in window.post_menu_steps[0]],
+                         ["b1", "b2", "b2a", "b2b", "b3", "b4", "b5", "b6", "b7", "b8", "b9"])
         thread.return_value.start.assert_called_once()
 
     def test_create_session_snapshots_b13_pause_setting(self):

@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import io
+import random
 import re
 import time
+from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
 from . import ui_backend
@@ -15,6 +17,7 @@ from .post_menu import AttemptDeadline, PostMenuStep, type_characters
 
 _BOX = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 _KEY_DELAY = 0.16
+_AUTH_PAGES = {"PHONE", "PHONE_FILLED", "NEW", "NAME", "NAME_FILLED", "OTP", "OTP_FILLED"}
 
 
 class WebStepBlocked(ToolError):
@@ -90,7 +93,8 @@ def _find(nodes, label):
 
 def _address_bar(nodes):
     """Find the browser URL field at the top, never a page's sign-in field."""
-    top = [node for node in nodes if _visible(node) and _box(node)[1] < 110]
+    height = next((n["_screen_height"] for n in nodes if "_screen_height" in n), 0)
+    top = [node for node in nodes if _visible(node) and _box(node)[1] < max(110, height * .13)]
     urls = [node for node in top if _text(node).casefold().startswith(
         ("https://", "http://", "www."))]
     if urls:
@@ -141,7 +145,134 @@ def _field(nodes, label):
             "bounds": f"[{x1},{y1}][{x2},{y2}]", "visible-to-user": "true"}
 
 
+def _amazon_url(nodes):
+    address = _address_bar(nodes)
+    value = _text(address).lower() if address else ""
+    if not value.startswith(("https://", "http://")):
+        value = "https://" + value
+    parsed = urlsplit(value)
+    host = parsed.hostname or ""
+    return parsed if host == "amazon.com" or host.endswith(".amazon.com") else None
+
+
+def _browse_body(nodes):
+    height = next((n["_screen_height"] for n in nodes if "_screen_height" in n), 0)
+    chrome = {"", "search amazon", "sign in", "sign in ›", "loading", "loading..."}
+    return tuple(sorted(_text(n).casefold() for n in nodes if _visible(n) and
+                        _box(n)[1] > max(110, height * .20) and
+                        _text(n).casefold() not in chrome and
+                        not _text(n).casefold().startswith(("https://", "http://"))))
+
+
+def _product_page(nodes):
+    """Do not confuse listing ratings or a shared header with product detail."""
+    url = _amazon_url(nodes)
+    if _address_bar(nodes) is not None and url is None:
+        return False
+    body = _browse_body(nodes)
+    if url and re.search(r"/(?:dp|gp/product)/", url.path):
+        # Specifications/description may replace all purchase labels on scroll.
+        # b2b additionally checks that the old catalogue body has been replaced.
+        return bool(body)
+    if url and url.path in {"", "/", "/s", "/gp/aw/h.html"}:
+        return False
+    detail = any(label in {"about this item", "product details"} for label in body)
+    brand = any(("visit the " in label and " store" in label) or label.startswith("brand:")
+                for label in body)
+    rating = any("out of 5 stars" in label for label in body)
+    return bool((detail or (brand and rating)) and
+                (url or _find(nodes, "Search Amazon") is not None))
+
+
+def _product_targets(nodes):
+    """Current price/deal anchors, independent of product names and campaigns."""
+    if _amazon_url(nodes) is None or _product_page(nodes):
+        return []
+    height = next((n["_screen_height"] for n in nodes if "_screen_height" in n), 0)
+    if not height:
+        return []
+    prices, deals = [], []
+    for node in nodes:
+        if not _visible(node):
+            continue
+        x1, y1, x2, y2 = _box(node)
+        width = node.get("_screen_width", 0)
+        if y1 < height * .22 or y2 > height * .86 or x1 < 0 or x2 > width:
+            continue
+        label = _text(node).strip()
+        if re.match(r"^(?:US\s*)?\$\s*\d", label, re.I):
+            prices.append(node)
+        elif re.fullmatch(r"\d{1,2}\s*%\s*off", label, re.I):
+            deals.append(node)
+    return prices or deals
+
+
+def _catalogue_page(nodes):
+    url = _amazon_url(nodes)
+    if url and re.search(r"/(?:dp|gp/product)/", url.path):
+        return False
+    page = _page(nodes)
+    if page in _AUTH_PAGES or page in {"PRODUCT", "BROWSER"}:
+        return False
+    if page == "AMAZON_HOME" or _product_targets(nodes):
+        return True
+    if url is None or url.path not in {"", "/", "/s", "/gp/aw/h.html"}:
+        return False
+    height = next((n["_screen_height"] for n in nodes if "_screen_height" in n), 0)
+    return bool(height and any(_visible(n) and _box(n)[1] > height * .22 and
+                _text(n).casefold() not in {"", "loading", "loading...", "sign in", "google"}
+                for n in nodes))
+
+
+def _browse_wait(stop, until):
+    while True:
+        if stop.is_set():
+            raise WebStepBlocked("Đã dừng máy này")
+        remaining = until - time.monotonic()
+        if remaining <= 0:
+            return
+        if stop.wait(min(.25, remaining)):
+            raise WebStepBlocked("Đã dừng máy này")
+
+
+def _wait_visual(phone, stop, predicate, label, seconds=40):
+    until = time.monotonic() + seconds
+    failures = 0
+    while time.monotonic() < until:
+        if stop.is_set():
+            raise WebStepBlocked("Đã dừng máy này")
+        try:
+            nodes = _visual(phone, stop)
+            failures = 0
+            if predicate(nodes):
+                return nodes
+        except ToolError:
+            failures += 1
+            if failures >= 3:
+                raise WebStepBlocked("Không đọc được màn web; kiểm tra rồi Tiếp tục")
+        if stop.wait(.5):
+            raise WebStepBlocked("Đã dừng máy này")
+    raise WebStepBlocked(f"Chưa thấy {label}; kiểm tra màn rồi Tiếp tục")
+
+
+def _slow_drag(phone, nodes, stop, *, down=True):
+    if stop.is_set():
+        raise WebStepBlocked("Đã dừng máy này")
+    size = next((n for n in nodes if "_screen_width" in n and "_screen_height" in n), None)
+    if size is None:
+        raise WebStepBlocked("Chưa xác định được kích thước màn Browser")
+    width, height = size["_screen_width"], size["_screen_height"]
+    x = round(width * random.uniform(.46, .60))
+    top, bottom = round(height * random.uniform(.38, .44)), round(height * random.uniform(.74, .80))
+    start, end = (bottom, top) if down else (top, bottom)
+    cloud_adb(phone, "shell", "input", "swipe", str(x), str(start), str(x), str(end),
+              str(random.randint(1600, 2100)), timeout=7)
+
+
 def _page(nodes):
+    # An explicit foreign URL takes priority over Amazon-like page text.
+    if _address_bar(nodes) is not None and _amazon_url(nodes) is None:
+        return "BROWSER"
     labels = " ".join(_text(node).casefold() for node in nodes if _visible(node))
     if "verify mobile number" in labels and "enter security code" in labels:
         field = _field(nodes, "Enter security code")
@@ -155,6 +286,8 @@ def _page(nodes):
     if "enter mobile number or email" in labels and "welcome to amazon" in labels:
         field = _field(nodes, "Enter mobile number or email")
         return "PHONE_FILLED" if field and re.search(r"\d{7,}", _text(field)) else "PHONE"
+    if _product_page(nodes):
+        return "PRODUCT"
     if "search amazon" in labels and "sign in" in labels:
         return "AMAZON_HOME"
     if "google" in labels or "www.google.com" in labels:
@@ -248,26 +381,28 @@ def _type_field(phone, nodes, stop, label, value):
 
 def resume_web_index(phone, stop, state):
     """Use the live page when Continue follows a manual repair."""
-    nodes = _snapshot(phone, stop)
+    nodes = _visual(phone, stop)
     page = _page(nodes)
-    if page in {"BROWSER", "UNKNOWN"}:
-        # Android's native tree can lag behind the page visible in Browser.
-        visual_page = _page(_visual(phone, stop))
-        if visual_page != "UNKNOWN":
-            page = visual_page
-    mapping = {"HOME": 0, "BROWSER": 1, "AMAZON_HOME": 2,
-               "PHONE": 3, "PHONE_FILLED": 4, "NEW": 4,
-               "NAME": 5, "NAME_FILLED": 6, "OTP": 7, "OTP_FILLED": 8}
+    mapping = {"HOME": 0, "PHONE": 5, "PHONE_FILLED": 6, "NEW": 6,
+               "NAME": 7, "NAME_FILLED": 8, "OTP": 9, "OTP_FILLED": 10}
     if page in mapping:
         return mapping[page]
     if state.web_create_sent:
-        return 8
+        return 10
+    if state.web_browse_done:
+        return 4  # b3 locates Sign in even when Back restored a scrolled page.
+    if state.web_browse_tap_sent or page == "PRODUCT" or state.web_browse_home_done:
+        return 3
+    if page == "AMAZON_HOME" or state.web_browse_home_ready:
+        return 2
+    if page == "BROWSER":
+        return 1
     raise WebStepBlocked("Màn Browser chưa khớp b1–b9; kiểm tra rồi Tiếp tục")
 
 
 def build_web_reg_steps(phone, state, on_otp=lambda _code: None,
                         on_status=lambda _status: None):
-    """Nine steps from the Browser icon through the yellow OTP submit button."""
+    """Web b1–b9, including b2a/b2b browsing before Sign in."""
     def guarded(action):
         def run(job, deadline, stop):
             try:
@@ -328,27 +463,110 @@ def build_web_reg_steps(phone, state, on_otp=lambda _code: None,
             raise WebStepBlocked("Đã dừng trước khi mở amazon.com")
         cloud_adb(phone, "shell", "input", "keyevent", "KEYCODE_ENTER", timeout=6)
 
+    def b2a(job, deadline, stop):
+        if state.web_browse_home_done or state.web_browse_tap_sent:
+            return
+        if not state.web_browse_home_ready:
+            nodes = _wait_visual(phone, stop, lambda n: _page(n) == "AMAZON_HOME" or
+                                 _page(n) in _AUTH_PAGES, "nội dung trang chủ Amazon")
+            if _page(nodes) in _AUTH_PAGES:
+                return
+            state.web_browse_home_ready = True
+        else:
+            nodes = _wait_visual(phone, stop, _catalogue_page, "danh sách sản phẩm Amazon")
+        while state.web_browse_home_scrolls < 6:
+            if state.web_browse_home_scrolls >= 3 and _product_targets(nodes):
+                state.web_browse_home_done = True
+                return
+            # Mark before dispatch: a transport timeout must not replay a drag.
+            state.web_browse_home_scrolls += 1
+            _slow_drag(phone, nodes, stop)
+            _browse_wait(stop, time.monotonic() + random.uniform(.7, 1.1))
+            nodes = _wait_visual(phone, stop, _catalogue_page,
+                                 "nội dung Amazon sau cuộn", seconds=15)
+        if not _product_targets(nodes):
+            raise WebStepBlocked("Chưa thấy sản phẩm đang hiện sau cuộn; kiểm tra rồi Tiếp tục")
+        state.web_browse_home_done = True
+
+    def b2b(job, deadline, stop):
+        if state.web_browse_done:
+            return
+        if not state.web_browse_tap_sent:
+            nodes = _wait_visual(phone, stop, lambda n: bool(_product_targets(n)) or
+                                 _product_page(n) or _page(n) in _AUTH_PAGES,
+                                 "sản phẩm đang hiện", seconds=20)
+            if _page(nodes) in _AUTH_PAGES:
+                return
+            if not _product_page(nodes):
+                target = random.choice(_product_targets(nodes))
+                state.web_browse_source_body = _browse_body(nodes)
+                state.web_browse_tap_sent = True
+                _tap(phone, target)
+                state.web_browse_load_until = time.monotonic() + random.uniform(2, 3)
+            else:
+                state.web_browse_tap_sent = True
+                state.web_browse_load_until = time.monotonic() + random.uniform(2, 3)
+        if not state.web_browse_back_sent:
+            def product_ready(nodes):
+                return _product_page(nodes) and (state.web_browse_product_seen or
+                       not state.web_browse_source_body or
+                       _browse_body(nodes) != state.web_browse_source_body)
+            if state.web_browse_load_until is None:
+                # A failed tap may already have arrived. Confirm it, never tap again blindly.
+                nodes = _wait_visual(phone, stop, product_ready, "trang chi tiết sản phẩm")
+                state.web_browse_load_until = time.monotonic() + random.uniform(2, 3)
+            _browse_wait(stop, state.web_browse_load_until)
+            nodes = _wait_visual(phone, stop, product_ready, "nội dung chi tiết sản phẩm")
+            state.web_browse_product_seen = True
+            while state.web_browse_product_scrolls < 2:
+                state.web_browse_product_scrolls += 1
+                _slow_drag(phone, nodes, stop)
+                if state.web_browse_product_scrolls == 2:
+                    state.web_browse_view_until = time.monotonic() + random.uniform(4, 5)
+                else:
+                    _browse_wait(stop, time.monotonic() + random.uniform(.7, 1.1))
+                nodes = _visual(phone, stop)
+                if not _product_page(nodes):
+                    raise WebStepBlocked("Màn đã đổi khi xem sản phẩm; kiểm tra rồi Tiếp tục")
+            if state.web_browse_view_until is None:
+                state.web_browse_view_until = time.monotonic() + random.uniform(4, 5)
+            _browse_wait(stop, state.web_browse_view_until)
+            state.web_browse_back_sent = True
+            cloud_adb(phone, "shell", "input", "keyevent", "KEYCODE_BACK", timeout=6)
+        _wait_visual(phone, stop, _catalogue_page, "trang danh sách sau Back", seconds=25)
+        state.web_browse_done = True
+
     def b3(job, deadline, stop):
         until = time.monotonic() + 50
+        read_failures = 0
         while time.monotonic() < until:
             if stop.is_set():
                 raise WebStepBlocked("Đã dừng máy này")
-            nodes = _snapshot(phone, stop)
+            try:
+                # Tap only what the current screenshot shows. Android's native
+                # tree may still describe Amazon while Google is on screen.
+                nodes = _visual(phone, stop)
+                read_failures = 0
+            except ToolError:
+                read_failures += 1
+                if read_failures >= 3:
+                    raise WebStepBlocked("Không chụp được màn Browser; kiểm tra rồi Tiếp tục")
+                stop.wait(.5)
+                continue
             if _page(nodes) in {"PHONE", "PHONE_FILLED", "NEW", "NAME",
                                 "NAME_FILLED", "OTP", "OTP_FILLED"}:
                 return
             sign_in = _find(nodes, "Sign in")
             amazon = _find(nodes, "Search Amazon") is not None
-            if sign_in is None or not amazon:
-                nodes = _visual(phone, stop)
-                if _page(nodes) in {"PHONE", "PHONE_FILLED", "NEW", "NAME",
-                                    "NAME_FILLED", "OTP", "OTP_FILLED"}:
-                    return
-                sign_in = _find(nodes, "Sign in")
-                amazon = _find(nodes, "Search Amazon") is not None
-            if sign_in is not None and amazon:
+            if sign_in is not None and amazon and _page(nodes) == "AMAZON_HOME":
                 _tap(phone, sign_in)
                 return
+            if state.web_browse_done and _catalogue_page(nodes):
+                if state.web_browse_return_scrolls >= 12:
+                    raise WebStepBlocked("Chưa thấy Sign in sau khi cuộn lên; kiểm tra rồi Tiếp tục")
+                state.web_browse_return_scrolls += 1
+                _slow_drag(phone, nodes, stop, down=False)
+                _browse_wait(stop, time.monotonic() + .5)
             stop.wait(.5)
         raise WebStepBlocked("Chưa thấy nút Sign in trên Amazon; kiểm tra màn rồi Tiếp tục")
 
@@ -443,8 +661,9 @@ def build_web_reg_steps(phone, state, on_otp=lambda _code: None,
         _tap(phone, _target(phone, nodes, stop, "Create your Amazon account"))
         state.web_create_sent = True
 
-    names = ("b1 mở Browser", "b2 nhập amazon.com", "b3 bấm Sign in",
+    names = ("b1 mở Browser", "b2 nhập amazon.com",
+             "b2a cuộn chậm xem hàng", "b2b xem sản phẩm ngẫu nhiên", "b3 bấm Sign in",
              "b4 nhập SĐT", "b5 xác nhận SĐT và Proceed", "b6 nhập tên",
              "b7 xác nhận tên", "b8 nhập OTP", "b9 bấm nút vàng tạo tài khoản")
-    actions = (b1, b2, b3, b4, b5, b6, b7, b8, b9)
+    actions = (b1, b2, b2a, b2b, b3, b4, b5, b6, b7, b8, b9)
     return tuple(PostMenuStep(name, guarded(action)) for name, action in zip(names, actions))

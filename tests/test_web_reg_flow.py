@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from amazon_android.cloud import CloudPhone
+from amazon_android.core import ToolError
 from amazon_android.post_menu import (AttemptDeadline, PostMenuSession, PostMenuStep,
                                       RegistrationState, type_characters)
 from amazon_android.runner import AccountData, RunJob
@@ -55,8 +56,8 @@ class WebRegFlowTests(unittest.TestCase):
         self.assertEqual(_page(name_page("Example User")), "NAME_FILLED")
         self.assertEqual(_page(otp_page()), "OTP")
         self.assertEqual(_page(otp_page("123456")), "OTP_FILLED")
-        with patch("amazon_android.web_reg_flow._snapshot", return_value=otp_page("123456")):
-            self.assertEqual(resume_web_index(self.phone, self.stop, self.state), 8)
+        with patch("amazon_android.web_reg_flow._visual", return_value=otp_page("123456")):
+            self.assertEqual(resume_web_index(self.phone, self.stop, self.state), 10)
 
     def test_b5_taps_continue_then_proceed_on_intermediate_screen(self):
         intermediate = [node("Looks like you're new to Amazon", 110),
@@ -64,7 +65,7 @@ class WebRegFlowTests(unittest.TestCase):
         with patch("amazon_android.web_reg_flow._wait_page",
                    side_effect=[phone_page("2025550123"), intermediate, name_page()]), \
              patch("amazon_android.web_reg_flow._tap") as tap:
-            self.steps[4].action(self.job, AttemptDeadline(90), self.stop)
+            self.steps[6].action(self.job, AttemptDeadline(90), self.stop)
         self.assertEqual(tap.call_count, 2)
         self.assertEqual(tap.call_args_list[0].args[1]["text"], "Continue")
         self.assertEqual(tap.call_args_list[1].args[1]["text"],
@@ -141,7 +142,7 @@ class WebRegFlowTests(unittest.TestCase):
                    side_effect=[0, 1, 51]), \
              patch("amazon_android.web_reg_flow._tap") as tap:
             with self.assertRaises(WebStepBlocked):
-                self.steps[2].action(self.job, AttemptDeadline(90), self.stop)
+                self.steps[4].action(self.job, AttemptDeadline(90), self.stop)
         tap.assert_not_called()
 
     def test_b3_taps_visible_amazon_sign_in_without_next_page_condition(self):
@@ -150,9 +151,32 @@ class WebRegFlowTests(unittest.TestCase):
              patch("amazon_android.web_reg_flow._visual", return_value=amazon_home()), \
              patch("amazon_android.web_reg_flow._tap") as tap, \
              patch("amazon_android.web_reg_flow._wait_page") as wait_page:
-            self.steps[2].action(self.job, AttemptDeadline(90), self.stop)
+            self.steps[4].action(self.job, AttemptDeadline(90), self.stop)
         self.assertEqual(tap.call_args.args[1]["text"], "Sign in ›")
         wait_page.assert_not_called()
+
+    def test_b3_waits_for_amazon_screenshot_even_if_native_tree_is_stale(self):
+        google = [node("https://www.google.com/", 35),
+                  node("Google", 170), node("Sign in", 135)]
+        with patch("amazon_android.web_reg_flow._snapshot",
+                   return_value=amazon_home()) as native, \
+             patch("amazon_android.web_reg_flow._visual",
+                   side_effect=[google, amazon_home()]) as capture, \
+             patch.object(self.stop, "wait", return_value=False), \
+             patch("amazon_android.web_reg_flow._tap") as tap:
+            self.steps[4].action(self.job, AttemptDeadline(90), self.stop)
+        native.assert_not_called()
+        self.assertEqual(capture.call_count, 2)
+        self.assertEqual(tap.call_args.args[1]["text"], "Sign in ›")
+
+    def test_b3_recaptures_after_transient_screenshot_failure(self):
+        with patch("amazon_android.web_reg_flow._visual",
+                   side_effect=[ToolError("temporary"), amazon_home()]) as capture, \
+             patch.object(self.stop, "wait", return_value=False), \
+             patch("amazon_android.web_reg_flow._tap") as tap:
+            self.steps[4].action(self.job, AttemptDeadline(90), self.stop)
+        self.assertEqual(capture.call_count, 2)
+        tap.assert_called_once()
 
     def test_b7_hides_keyboard_then_recaptures_continue(self):
         keyboard = name_page("Example User") + [node("?123", 850)]
@@ -164,7 +188,7 @@ class WebRegFlowTests(unittest.TestCase):
              patch("amazon_android.web_reg_flow._snapshot", return_value=visible), \
              patch("amazon_android.web_reg_flow.cloud_adb") as adb, \
              patch("amazon_android.web_reg_flow._tap") as tap:
-            self.steps[6].action(self.job, AttemptDeadline(90), self.stop)
+            self.steps[8].action(self.job, AttemptDeadline(90), self.stop)
         self.assertEqual(adb.call_args.args[-1], "KEYCODE_BACK")
         self.assertEqual(tap.call_args.args[1]["text"], "Continue")
         wait_page.assert_called_once()
@@ -180,7 +204,7 @@ class WebRegFlowTests(unittest.TestCase):
                    side_effect=lambda *_args, **_kwargs: actions.append("read") or "123456"), \
              patch("amazon_android.web_reg_flow._type_field",
                    side_effect=lambda *_args: actions.append("type")):
-            self.steps[7].action(self.job, AttemptDeadline(90), self.stop)
+            self.steps[9].action(self.job, AttemptDeadline(90), self.stop)
         self.assertEqual(actions, ["focus", "read", "type"])
 
     def test_page_wait_recaptures_screen_when_native_tree_is_stale(self):
@@ -208,8 +232,8 @@ class WebRegFlowTests(unittest.TestCase):
     def test_b9_taps_yellow_button_without_post_submit_screen_condition(self):
         with patch("amazon_android.web_reg_flow._wait_page", return_value=otp_page("123456")), \
              patch("amazon_android.web_reg_flow._tap") as tap:
-            self.steps[8].action(self.job, AttemptDeadline(90), self.stop)
-            self.steps[8].action(self.job, AttemptDeadline(90), self.stop)
+            self.steps[10].action(self.job, AttemptDeadline(90), self.stop)
+            self.steps[10].action(self.job, AttemptDeadline(90), self.stop)
         self.assertEqual(tap.call_count, 1)
         self.assertEqual(tap.call_args.args[1]["text"], "Create your Amazon account")
         self.assertTrue(self.state.web_create_sent)
@@ -217,7 +241,7 @@ class WebRegFlowTests(unittest.TestCase):
     def test_missing_account_pauses_instead_of_entering_another_row(self):
         empty = RunJob(0, "batch", None)
         with self.assertRaises(WebStepBlocked):
-            self.steps[3].action(empty, AttemptDeadline(90), self.stop)
+            self.steps[5].action(empty, AttemptDeadline(90), self.stop)
 
     def test_character_input_waits_between_keys(self):
         stop = Mock(is_set=Mock(return_value=False), wait=Mock(return_value=False))

@@ -154,6 +154,18 @@ class RegistrationState:
     country_reverse_swipes: int = 0
     web_sms_requested_at: float | None = None
     web_create_sent: bool = False
+    web_browse_home_ready: bool = False
+    web_browse_home_scrolls: int = 0
+    web_browse_home_done: bool = False
+    web_browse_tap_sent: bool = False
+    web_browse_source_body: tuple[str, ...] = field(default_factory=tuple, repr=False)
+    web_browse_load_until: float | None = None
+    web_browse_product_seen: bool = False
+    web_browse_product_scrolls: int = 0
+    web_browse_view_until: float | None = None
+    web_browse_back_sent: bool = False
+    web_browse_return_scrolls: int = 0
+    web_browse_done: bool = False
 
 
 @dataclass
