@@ -30,6 +30,7 @@ from .registration import PHONE
 from .runner import AccountData, RunJob, run_batch, retry_preparation
 from .settings import CHANGE_US_FROM_START, REG_BY_WEB, AppSettings, load_settings, save_settings
 from .change_us_flow import build_change_us_steps
+from .web_reg_flow import build_web_reg_steps, resume_web_index
 from .swarmote_desktop import (
     ProxyConfig, open_adb_shell, profile_status,
 )
@@ -1513,7 +1514,7 @@ class Window:
             if worker is not None and worker.is_alive():
                 event = self.phone_stop_after_step.get(index)
                 return event is not None and event.is_set()
-            return index in self.jobs and state not in {"menu_only", "web_ready"} and (
+            return index in self.jobs and state != "menu_only" and (
                 not self.running or state in {"error", "uncertain", "stopped",
                                               "retry_queued", "queued",
                                               "post_paused", "post_stopped"})
@@ -1712,14 +1713,14 @@ class Window:
                 card_only.set(False)
 
         ctk.CTkSwitch(
-            card, text="Reg bằng web · dừng sau khi mở Profile",
+            card, text="Reg bằng web · Browser b1–b9",
             variable=web_mode, onvalue=True, offvalue=False,
             command=select_web,
             text_color=BODY, fg_color=BORDER,
             progress_color=BLUE, button_color=WHITE,
             font=ctk.CTkFont("Segoe UI", 13, weight="normal"),
         ).pack(anchor="w", padx=22, pady=(14, 3))
-        self._label(card, "Chỉ cần proxy; dừng trước Apps/tìm z, không cài Amazon.",
+        self._label(card, "Chạy mẻ chỉ cần proxy; tới b4 cần SĐT, tên và URL OTP.",
                     12, color=MUTED).pack(anchor="w", padx=22)
         self._label(card, "Tắt Đăng nhập, Đổi US và Reg bằng web: Tạo tài khoản.",
                     12, color=MUTED).pack(anchor="w", padx=22)
@@ -1754,7 +1755,7 @@ class Window:
                 return
             self.settings = updated
             dialog.destroy()
-            mode_label = ("Reg bằng web · dừng sau mở Profile" if updated.account_flow_mode == REG_BY_WEB
+            mode_label = ("Reg bằng web · Browser b1–b9" if updated.account_flow_mode == REG_BY_WEB
                           else "Đổi US từ đầu · b1–b17" if updated.account_flow_mode == CHANGE_US_FROM_START
                           else "Đăng nhập + địa chỉ + thẻ" if updated.login_followup == "address_and_card"
                           else "Đăng nhập + thẻ" if updated.login_followup == "card_only"
@@ -1857,8 +1858,8 @@ class Window:
         item = (self.registry.get(self.jobs[index].batch_id, index)
                 if index in self.jobs and self.registry is not None else None)
         if item is not None and item.get("stage") == "WEB_READY":
-            self.status[index] = (f"{item['name']} đã mở · dừng trước tải z", "web_ready")
-            self._refresh_devices()
+            select_manual()
+            self._start_post_menu(index)
             return
         job = self.jobs.get(index)
         if ((item is None and job is not None and getattr(job, "proxy", None) is not None) or
@@ -2067,7 +2068,10 @@ class Window:
             raise ToolError(f"{label}: SĐT chưa hợp lệ")
         if not name or len(name) > 100:
             raise ToolError(f"{label}: tên Amazon chưa hợp lệ")
-        if not password or any(ord(c) < 33 or ord(c) > 126 for c in password):
+        mode = getattr(self, "run_flow_mode",
+                       getattr(self, "settings", AppSettings()).account_flow_mode)
+        if (mode != REG_BY_WEB and
+                (not password or any(ord(c) < 33 or ord(c) > 126 for c in password))):
             raise ToolError(f"{label}: mật khẩu không được trống, chỉ nhận ASCII không dấu cách")
         url = validate_otp_url(row["otp_url"].get())
         card = validate_card(row["card"].get()) if row["card"].get() else ""
@@ -2114,16 +2118,70 @@ class Window:
         finally:
             pythoncom.CoUninitialize()
 
-    def _start_post_menu(self, index: int) -> None:
-        """Start this phone's post-menu steps after its Amazon menu opens."""
+    def _start_web_connect(self, index: int) -> None:
+        """Attach the exact Running Profile's ADB tunnel before Browser b1."""
+        worker = self.preparation_retry_workers.get(index)
+        if worker is not None and worker.is_alive():
+            return
+        job = self.jobs.get(index)
+        item = self.registry.get(job.batch_id, index) if job and self.registry else None
+        if item is None or item.get("stage") != "WEB_READY":
+            self.events.put((index, "Profile web chưa xác nhận; bấm Tiếp tục sau khi kiểm tra",
+                             "post_paused", None))
+            return
+        context = {"registry": self.registry, "events": self.events,
+                   "serials": self.phone_serials, "stop": self.cancel,
+                   "phone_stop": self.phone_stop_after_step.setdefault(index, threading.Event())}
+        worker = threading.Thread(target=self._run_web_connect,
+                                  args=(job, context), daemon=True)
+        self.preparation_retry_workers[index] = worker
+        worker.start()
+
+    def _run_web_connect(self, job: RunJob, context) -> None:
+        import pythoncom
+        pythoncom.CoInitializeEx(pythoncom.COINIT_MULTITHREADED)
+        try:
+            retry_preparation(job, context["registry"],
+                              lambda *_event: None, context["stop"],
+                              stop_after_step=context["phone_stop"],
+                              start_if_offline=True, flow_mode=REG_BY_WEB)
+            if context["stop"].is_set() or context["phone_stop"].is_set():
+                raise ToolError("Đã dừng trước khi nối Browser")
+            item = context["registry"].get(job.batch_id, job.index)
+            shell = open_adb_shell(item["name"], item["device_id"], stop=context["stop"])
+            if context["stop"].is_set() or context["phone_stop"].is_set():
+                raise ToolError("Đã dừng sau khi nối ADB")
+            context["serials"][job.index] = shell["serial"]
+            context["events"].put((job.index, f"{item['name']} đã nối Browser · bắt đầu b1",
+                                   "web_connected", item["name"]))
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, ToolError) else type(exc).__name__
+            context["events"].put((job.index,
+                f"Chưa nối được Browser: {reason} · sửa rồi bấm Tiếp tục",
+                "post_paused", None))
+        finally:
+            pythoncom.CoUninitialize()
+
+    def _start_post_menu(self, index: int, *, web_connected: bool = False) -> None:
+        """Start the selected phone's Amazon or Browser steps."""
         existing_session = self.post_menu_sessions.get(index)
-        mode = (existing_session.registration.flow_mode
-                if existing_session is not None and
-                existing_session.registration.flow_mode != "auto"
-                else getattr(self, "settings", AppSettings()).account_flow_mode)
+        job = self.jobs.get(index)
+        registry = getattr(self, "registry", None)
+        item = registry.get(job.batch_id, index) if job is not None and registry is not None else None
+        mode = getattr(self, "settings", AppSettings()).account_flow_mode
+        if item is not None:
+            mode = item.get("flow_mode", mode)
+        if existing_session is not None and existing_session.registration.flow_mode != "auto":
+            mode = existing_session.registration.flow_mode
         change_us_mode = mode == CHANGE_US_FROM_START
+        web_mode = mode == REG_BY_WEB
+        if web_mode and not web_connected:
+            if self.cancel.is_set():
+                return
+            self._start_web_connect(index)
+            return
         factory = self.post_menu_step_factories.get(index)
-        if factory is None and not change_us_mode:
+        if factory is None and not (change_us_mode or web_mode):
             name = f"q{index + 1}"
             self.events.put((index,
                              f"{name} đã tới menu; chưa có hướng dẫn b1–b3 riêng nên chưa thể nối luồng chung b4–b11",
@@ -2133,9 +2191,8 @@ class Window:
             self.events.put((index, f"q{index + 1} đã tới menu; mẻ đang dừng",
                              "stopped", f"q{index + 1}"))
             return
-        job = self.jobs.get(index)
         serial = self.phone_serials.get(index)
-        if job is None or (job.account is None and not change_us_mode):
+        if job is None or (job.account is None and not (change_us_mode or web_mode)):
             self.events.put((index,
                              f"q{index + 1} đã tới menu nhưng chưa có hàng Amazon trong mẻ",
                              "menu_only", f"q{index + 1}"))
@@ -2161,11 +2218,18 @@ class Window:
             return
         worker = self.post_menu_workers.get(index)
         if worker is not None and worker.is_alive():
-            self.root.after(100, lambda slot=index: self._start_post_menu(slot))
+            self.root.after(100, lambda slot=index, connected=web_connected:
+                            self._start_post_menu(slot, web_connected=connected))
             return
         steps = self.post_menu_steps.get(index)
         if steps is None or session.bound_serial != serial:
-            steps = (build_change_us_steps(
+            steps = (build_web_reg_steps(
+                CloudPhone(serial), session.registration,
+                lambda code, batch_id=job.batch_id, slot=index, output=self.otp_events:
+                    output.put((batch_id, slot, code)),
+                lambda status, batch_id=job.batch_id, slot=index, output=self.otp_status_events:
+                    output.put((batch_id, slot, status)))
+                     if web_mode else build_change_us_steps(
                 CloudPhone(serial), session.registration,
                 lambda code, batch_id=job.batch_id, slot=index, output=self.otp_events:
                     output.put((batch_id, slot, code)),
@@ -2210,7 +2274,7 @@ class Window:
             "after_step": self.phone_stop_after_step.setdefault(job.index, threading.Event())}
         try:
             def route(current, active_job, deadline, active_stop):
-                if session.registration.flow_mode == CHANGE_US_FROM_START:
+                if session.registration.flow_mode in {CHANGE_US_FROM_START, REG_BY_WEB}:
                     return None
                 if context["factories"].get(active_job.index) is build_random_steps:
                     return None  # The random prefix also runs on list menus.
@@ -2221,6 +2285,20 @@ class Window:
             def reconcile(current, active_job, deadline, active_stop):
                 nonlocal steps
                 phone = CloudPhone(context["serials"][active_job.index])
+                if session.registration.flow_mode == REG_BY_WEB:
+                    target = resume_web_index(phone, active_stop, session.registration)
+                    if target == current and session.bound_serial == phone.serial:
+                        return None
+                    replacement = build_web_reg_steps(
+                        phone, session.registration,
+                        lambda code, batch_id=active_job.batch_id, slot=job.index:
+                            context["otp"].put((batch_id, slot, code)),
+                        lambda status, batch_id=active_job.batch_id, slot=job.index:
+                            context["otp_status"].put((batch_id, slot, status)))
+                    context["steps"][job.index] = replacement
+                    session.bound_serial = phone.serial
+                    steps = replacement
+                    return target, replacement
                 target = resume_common_index(phone, steps, current,
                                              deadline, active_stop,
                                              session.registration, active_job)
@@ -2281,7 +2359,8 @@ class Window:
                         values["phone"].strip(), values["full_name"].strip(),
                         values["amazon_password"], values["otp_url"].strip(),
                         values["card"].strip(),
-                    ) if values["phone"] and self.settings.account_flow_mode != REG_BY_WEB
+                    ) if values["phone"] and (self.settings.account_flow_mode != REG_BY_WEB or
+                         values["full_name"] and values["otp_url"])
                       else None)
                     self.jobs[index] = RunJob(index, self.draft.batch_id, proxy,
                                               account=account)
@@ -2501,7 +2580,11 @@ class Window:
                     if self.selected == index:
                         self._refresh_selected_progress()
                     self._schedule_refresh()
-                    if state == "done":
+                    if state == "web_connected":
+                        self._start_post_menu(index, web_connected=True)
+                    elif state == "web_ready":
+                        self._start_post_menu(index)
+                    elif state == "done":
                         self._start_post_menu(index)
         except queue.Empty:
             pass

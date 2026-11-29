@@ -12,6 +12,63 @@ from amazon_android.settings import CHANGE_US_FROM_START, REG_BY_WEB, AppSetting
 
 
 class DesktopResumeTests(unittest.TestCase):
+    def test_web_ready_starts_browser_connection_for_its_profile(self):
+        window = Window.__new__(Window)
+        window.settings = AppSettings(account_flow_mode=REG_BY_WEB)
+        window.registry = Mock(get=Mock(return_value={"flow_mode": REG_BY_WEB,
+                                                        "stage": "WEB_READY"}))
+        window.jobs = {0: RunJob(0, "batch", None)}
+        window.post_menu_sessions = {}
+        window.cancel = threading.Event()
+        with patch.object(window, "_start_web_connect") as connect:
+            window._start_post_menu(0)
+        connect.assert_called_once_with(0)
+
+    def test_web_connection_keeps_exact_profile_serial(self):
+        window = Window.__new__(Window)
+        events = queue.Queue()
+        serials = {}
+        registry = Mock(get=Mock(return_value={"name": "q1", "device_id": "ACNq1",
+                                               "stage": "WEB_READY"}))
+        context = {"registry": registry, "events": events, "serials": serials,
+                   "stop": threading.Event(), "phone_stop": threading.Event()}
+        job = RunJob(0, "batch", None)
+        with patch("amazon_android.desktop.retry_preparation") as resume, \
+             patch("amazon_android.desktop.open_adb_shell",
+                   return_value={"serial": "127.0.0.1:5001"}) as shell:
+            window._run_web_connect(job, context)
+        self.assertEqual(serials, {0: "127.0.0.1:5001"})
+        shell.assert_called_once()
+        self.assertEqual(shell.call_args.args[:2], ("q1", "ACNq1"))
+        self.assertEqual(events.get_nowait()[2], "web_connected")
+        self.assertTrue(resume.called)
+
+    def test_web_connection_builds_nine_browser_steps(self):
+        window = Window.__new__(Window)
+        window.settings = AppSettings(account_flow_mode=REG_BY_WEB)
+        window.registry = Mock(get=Mock(return_value={"flow_mode": REG_BY_WEB,
+                                                        "stage": "WEB_READY"}))
+        window.jobs = {0: RunJob(0, "batch", None)}
+        window.post_menu_sessions = {}
+        window.post_menu_step_factories = {}
+        window.post_menu_workers = {}
+        window.post_menu_steps = {}
+        window.post_menu_stops = {}
+        window.post_menu_resume_after_stop = set()
+        window.phone_stop_after_step = {}
+        window.phone_serials = {0: "127.0.0.1:5001"}
+        window.menu_opened_at = {}
+        window.cancel = threading.Event()
+        window.events = queue.Queue()
+        window.otp_events = queue.Queue()
+        window.otp_status_events = queue.Queue()
+        window.values = [{"profile_name": Mock(get=Mock(return_value="q1"))}]
+        with patch("amazon_android.desktop.threading.Thread") as thread:
+            window._start_post_menu(0, web_connected=True)
+        self.assertEqual(window.post_menu_sessions[0].registration.flow_mode, REG_BY_WEB)
+        self.assertEqual(len(window.post_menu_steps[0]), 9)
+        thread.return_value.start.assert_called_once()
+
     def test_create_session_snapshots_b13_pause_setting(self):
         window = Window.__new__(Window)
         window.settings = AppSettings(pause_before_b13=True)

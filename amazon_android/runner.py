@@ -67,6 +67,15 @@ def retry_preparation(job, registry, emit, stop, menu_ready=None, stop_after_ste
         item = registry.get(job.batch_id, job.index)
         flow_mode = item.get("flow_mode", flow_mode) if item else flow_mode
         if item and item.get("stage") == "WEB_READY":
+            if start_if_offline:
+                profile = profile_status(item["name"])
+                if profile.get("device_id") != item.get("device_id"):
+                    raise ToolError("Device ID đã đổi; không Start lại Profile này")
+                if profile["state"] == "Offline":
+                    emit(job.index, f"Đang mở thủ công {item['name']}", "running", item["name"])
+                    _start_and_confirm(item["name"], item["device_id"], stop)
+                return _wait_for_web_profile(job, item["name"], item["device_id"],
+                                             registry, emit, stop, stop_after_step)
             emit(job.index, f"{item['name']} đã mở · dừng trước tải z", "web_ready", item["name"])
             return
         if (item and not item.get("device_id") and item.get("stage") in

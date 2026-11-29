@@ -148,6 +148,20 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.registry.get("batch", 0)["stage"], "WEB_READY")
         self.assertEqual(events[-1][2], "web_ready")
 
+    def test_reg_by_web_continue_reopens_completed_offline_profile(self):
+        self.registry.reserve("batch", 0, self.status, flow_mode=REG_BY_WEB)
+        self.existing.add("q1")
+        self.registry.mark("batch", 0, "DONE", device_id="ACNq1", stage="WEB_READY")
+        events = []
+        with patch("amazon_android.runner.profile_status", self.status), \
+             patch("amazon_android.runner.start_profile", self.start), \
+             patch("amazon_android.runner.install_amazon", self.install):
+            retry_preparation(self.jobs[0], self.registry,
+                              lambda *event: events.append(event), self.stop,
+                              start_if_offline=True)
+        self.assertEqual(self.calls, ["start:q1"])
+        self.assertEqual(events[-1][2], "web_ready")
+
     def test_two_running_slots_start_next_phone_when_one_closes(self):
         result, events = self.execute(start_group_size=2)
         self.assertEqual(result['menu_open'], 3)

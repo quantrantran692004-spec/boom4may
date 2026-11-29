@@ -152,6 +152,8 @@ class RegistrationState:
     reload_card_fields_sent: set[int] = field(default_factory=set, repr=False)
     country_reverse_started: bool = False
     country_reverse_swipes: int = 0
+    web_sms_requested_at: float | None = None
+    web_create_sent: bool = False
 
 
 @dataclass
@@ -249,13 +251,14 @@ class PostMenuSession:
                     target, replacement = resumed
                     if target < 0 or target >= len(steps) or len(replacement) != len(steps):
                         raise ValueError("Invalid resume step")
-                    if target > self.next_step and any(not (
+                    if (target > self.next_step and
+                            self.registration.flow_mode != "reg_by_web" and any(not (
                             re.match(r"b(?:[4-9]|10|11)[a-z]?(?:\s|$)", step.name) or
                             (self.registration.flow_mode == 'create' or
                              self.registration.flow_mode == 'login' and
                              self.registration.login_followup != 'none') and re.match(
                                 r"b(?:2[3-9]|3[0-9])(?:\s|$)", step.name))
-                            for step in steps[self.next_step:target]):
+                            for step in steps[self.next_step:target])):
                         raise ValueError("Cannot skip unverified steps on resume")
                     with self._lock:
                         self.next_step = target
@@ -353,7 +356,7 @@ class PostMenuSession:
 
 
 def type_characters(phone: CloudPhone, value: str, deadline: AttemptDeadline,
-                    stop: threading.Event) -> None:
+                    stop: threading.Event, *, key_delay: float = 0) -> None:
     """Send one Android text key event per character; never use clipboard/paste."""
     if any(ord(char) < 32 or ord(char) > 126 for char in value):
         raise ToolError("Trường có ký tự Android chưa gõ được; sửa trực tiếp trên máy")
@@ -368,3 +371,5 @@ def type_characters(phone: CloudPhone, value: str, deadline: AttemptDeadline,
                            check=False)
         if result.returncode:
             raise ToolError(f"Android không gõ được ký tự thứ {position}")
+        if key_delay and position < len(value) and stop.wait(key_delay):
+            raise ToolError("Đã dừng khi đang gõ")
