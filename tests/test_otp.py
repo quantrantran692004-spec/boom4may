@@ -7,13 +7,16 @@ from amazon_android.otp import extract_otp, read_otp, validate_otp_url, wait_for
 
 
 class OtpTests(unittest.TestCase):
-    def test_extracts_only_amazon_sign_in_code(self):
+    def test_extracts_single_code_without_requiring_amazon_wording(self):
         self.assertEqual(extract_otp(
             "yes|Amazon: 354670 is your sign-in code. For your security, don't share it."
         ), "354670")
         self.assertIsNone(extract_otp("no|Waiting for SMS 123456"))
+        self.assertEqual(extract_otp("yes|Verification code: 123456"), "123456")
+        self.assertEqual(extract_otp("123456"), "123456")
+        self.assertIsNone(extract_otp("yes|Waiting for code"))
         with self.assertRaises(ToolError):
-            extract_otp("yes|Another service: 123456 is your code")
+            extract_otp("yes|Codes 123456 and 654321")
 
     def test_url_validation_rejects_wrong_endpoint_and_duplicate_token_parameter(self):
         self.assertEqual(validate_otp_url("https://apifc.net/smsrecord?token=test"),

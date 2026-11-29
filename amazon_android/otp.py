@@ -17,7 +17,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from .core import ToolError
 
 
-CODE = re.compile(r"^yes\|Amazon:\s*(\d{6})\s+is your sign-in code\.", re.IGNORECASE)
+CODE = re.compile(r"(?<!\d)\d{6}(?!\d)")
 
 
 def validate_otp_url(raw: str) -> str:
@@ -45,14 +45,16 @@ def otp_token(raw: str) -> str:
 
 
 def extract_otp(body: str) -> str | None:
-    """Extract only Amazon's sign-in code, never an unrelated digit sequence."""
+    """Read a single six-digit code from the assigned SMS-record response."""
     response = body.strip()
-    match = CODE.match(response)
-    if match:
-        return match.group(1)
-    if response.lower().startswith("yes|"):
-        raise ToolError("Phản hồi OTP không đúng mẫu Amazon đã xác nhận")
-    return None
+    if response.lower().startswith("no|"):
+        return None
+    if not response.lower().startswith("yes|") and not re.fullmatch(r"\d{6}", response):
+        return None
+    codes = set(CODE.findall(response))
+    if len(codes) > 1:
+        raise ToolError("Phản hồi OTP có nhiều mã sáu số; kiểm tra mã đúng hàng máy")
+    return next(iter(codes), None)
 
 
 class _NoRedirect(HTTPRedirectHandler):

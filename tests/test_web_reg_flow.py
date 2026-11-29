@@ -102,6 +102,51 @@ class WebRegFlowTests(unittest.TestCase):
         self.assertEqual(tap.call_args.args[1]["text"], "Sign in ›")
         wait_page.assert_not_called()
 
+    def test_b7_hides_keyboard_then_recaptures_continue(self):
+        keyboard = name_page("Example User") + [node("?123", 850)]
+        visible = name_page("Example User")
+        with patch("amazon_android.web_reg_flow._wait_page",
+                   return_value=name_page("Example User")) as wait_page, \
+             patch("amazon_android.web_reg_flow._visual",
+                   side_effect=[keyboard, visible]), \
+             patch("amazon_android.web_reg_flow._snapshot", return_value=visible), \
+             patch("amazon_android.web_reg_flow.cloud_adb") as adb, \
+             patch("amazon_android.web_reg_flow._tap") as tap:
+            self.steps[6].action(self.job, AttemptDeadline(90), self.stop)
+        self.assertEqual(adb.call_args.args[-1], "KEYCODE_BACK")
+        self.assertEqual(tap.call_args.args[1]["text"], "Continue")
+        wait_page.assert_called_once()
+        self.assertIsNotNone(self.state.web_sms_requested_at)
+
+    def test_b8_focuses_otp_field_before_reading_code(self):
+        actions = []
+        with patch("amazon_android.web_reg_flow._wait_page", return_value=otp_page()), \
+             patch("amazon_android.web_reg_flow._snapshot", return_value=otp_page()), \
+             patch("amazon_android.web_reg_flow._tap",
+                   side_effect=lambda *_: actions.append("focus")), \
+             patch("amazon_android.web_reg_flow.wait_for_new_otp",
+                   side_effect=lambda *_args, **_kwargs: actions.append("read") or "123456"), \
+             patch("amazon_android.web_reg_flow._type_field",
+                   side_effect=lambda *_args: actions.append("type")):
+            self.steps[7].action(self.job, AttemptDeadline(90), self.stop)
+        self.assertEqual(actions, ["focus", "read", "type"])
+
+    def test_page_wait_recaptures_screen_when_native_tree_is_stale(self):
+        from amazon_android.web_reg_flow import _wait_page
+        with patch("amazon_android.web_reg_flow._snapshot",
+                   return_value=[node("https://www.google.com/", 35)]), \
+             patch("amazon_android.web_reg_flow._visual", return_value=otp_page()):
+            self.assertEqual(_page(_wait_page(self.phone, self.stop, {"OTP"},
+                                               "OTP", seconds=1)), "OTP")
+
+    def test_missing_button_gets_second_screenshot_before_pause(self):
+        from amazon_android.web_reg_flow import _target
+        with patch("amazon_android.web_reg_flow._visual",
+                   side_effect=[[], [node("Continue", 410)]]) as capture:
+            self.assertEqual(_target(self.phone, [], self.stop, "Continue")["text"],
+                             "Continue")
+        self.assertEqual(capture.call_count, 2)
+
     def test_continue_uses_visible_amazon_page_when_native_tree_lags(self):
         with patch("amazon_android.web_reg_flow._snapshot",
                    return_value=[node("https://www.google.com/", 35)]), \

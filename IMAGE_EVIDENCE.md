@@ -1,6 +1,6 @@
 # Ảnh hướng dẫn q1/q2 và menu chung lưu cục bộ
 
-13 ảnh Reg bằng web người dùng gửi ngày 29/11/2026 mô tả b1–b9 trên Browser của Profile, gồm màn trung gian Proceed sau Continue SĐT. OCR cục bộ đã đối chiếu biểu tượng Browser, Sign in, ô SĐT/tên/OTP và nút vàng. Ảnh chứa SĐT/OTP nên giữ ở tệp đính kèm tạm, không chép vào repository công khai; mô tả bước nằm ở mục P06 của [STEP_INVENTORY.md](STEP_INVENTORY.md). Chưa có ảnh màn sau b9.
+13 ảnh Reg bằng web người dùng gửi ngày 29/11/2026 mô tả b1–b9 trên Browser của Profile, gồm màn trung gian Proceed sau Continue SĐT. OCR cục bộ đã đối chiếu biểu tượng Browser, Sign in, ô SĐT/tên/OTP và nút vàng. Bốn ảnh lỗi bổ sung cùng ngày cho thấy b7 ô tên đã điền nhưng bàn phím che Continue, b8 đã hiện ô mã và nút vàng nhưng parser báo phản hồi OTP khác câu mẫu. OCR cục bộ nhận `?123` trên ảnh b7 và ô Enter security code trên ảnh b8. Ảnh chứa SĐT/OTP nên giữ ở tệp đính kèm tạm, không chép vào repository công khai; mô tả bước nằm ở mục P06 của [STEP_INVENTORY.md](STEP_INVENTORY.md). Chưa có ảnh màn sau b9.
 
 Ảnh trạng thái [Máy 5 chờ tạo lại Profile sau mẻ](flow_images/shared/23nov_machine5_retry_wait.png) do người dùng gửi ngày 23/11/2026 chứng minh nhánh Tiếp tục cũ vẫn xếp hàng khi mẻ đang chạy; ảnh không cho biết Profile đã được tạo hay thao tác mới đã chạy thật.
 

@@ -161,6 +161,10 @@ def _wait_page(phone, stop, wanted, label, seconds=45):
             raise WebStepBlocked("Đã dừng máy này")
         try:
             nodes = _snapshot(phone, stop)
+            if _page(nodes) not in wanted:
+                visual = _visual(phone, stop)
+                if _page(visual) in wanted:
+                    return visual
             failures = 0
         except ToolError:
             failures += 1
@@ -176,7 +180,11 @@ def _wait_page(phone, stop, wanted, label, seconds=45):
 
 def _target(phone, nodes, stop, label):
     target = _find(nodes, label)
-    if target is None:
+    for attempt in range(2):
+        if target is not None:
+            break
+        if attempt and stop.wait(.35):
+            raise WebStepBlocked("Đã dừng máy này")
         target = _find(_visual(phone, stop), label)
     if target is None:
         raise WebStepBlocked(f"Chưa thấy nút {label}; kiểm tra màn rồi Tiếp tục")
@@ -368,18 +376,35 @@ def build_web_reg_steps(phone, state, on_otp=lambda _code: None,
         nodes = _wait_page(phone, stop, {"NAME", "NAME_FILLED", "OTP", "OTP_FILLED"},
                            "nút vàng Continue dưới tên", seconds=30)
         if _page(nodes) in {"NAME", "NAME_FILLED"}:
+            visual = _visual(phone, stop)
+            keyboard = any(_text(node).casefold() in {"?123", "? 123"} and
+                           _visible(node) for node in visual)
+            keyboard = keyboard or any("inputmethod" in node.get("package", "").casefold()
+                                       and _visible(node) for node in nodes)
+            if keyboard:
+                cloud_adb(phone, "shell", "input", "keyevent", "KEYCODE_BACK", timeout=6)
+                if stop.wait(.4):
+                    raise WebStepBlocked("Đã dừng sau khi ẩn bàn phím")
+                nodes = _snapshot(phone, stop)
+                visual = _visual(phone, stop)
+            button = _target(phone, visual, stop, "Continue")
+            _tap(phone, button)
             state.web_sms_requested_at = time.monotonic()
-            _tap(phone, _target(phone, nodes, stop, "Continue"))
-            _wait_page(phone, stop, {"OTP", "OTP_FILLED"}, "form OTP", seconds=45)
 
     def b8(job, deadline, stop):
         data = _account(job)
         nodes = _wait_page(phone, stop, {"OTP", "OTP_FILLED"}, "ô OTP", seconds=45)
         field = _field(nodes, "Enter security code")
+        if field is None:
+            nodes = _visual(phone, stop)
+            field = _field(nodes, "Enter security code")
+        if field is None:
+            raise WebStepBlocked("Chưa thấy ô nhập OTP; kiểm tra màn rồi Tiếp tục")
         current = re.sub(r"\D", "", _text(field)) if field else ""
         if len(current) == 6:
             state.code = current
         else:
+            _tap(phone, field)
             if state.web_sms_requested_at is None:
                 state.web_sms_requested_at = time.monotonic()
             on_status("Đang chờ mã")
@@ -389,7 +414,10 @@ def build_web_reg_steps(phone, state, on_otp=lambda _code: None,
                     not_before=state.web_sms_requested_at + 4)
             if not re.fullmatch(r"\d{6}", state.code):
                 raise WebStepBlocked("OTP chưa đủ sáu số; kiểm tra rồi Tiếp tục")
-            _type_field(phone, nodes, stop, "Enter security code", state.code)
+            fresh = _snapshot(phone, stop)
+            if _page(fresh) not in {"OTP", "OTP_FILLED"}:
+                fresh = _visual(phone, stop)
+            _type_field(phone, fresh, stop, "Enter security code", state.code)
         on_otp(state.code)
         on_status("Đã nhập mã")
 
