@@ -11,6 +11,7 @@ from .profile_registry import default_path
 
 
 CHANGE_US_FROM_START = "change_us_from_start"
+REG_BY_WEB = "reg_by_web"
 
 
 @dataclass(frozen=True)
@@ -29,8 +30,8 @@ class AppSettings:
         if not isinstance(self.pause_before_b13, bool):
             raise ToolError("Tùy chọn dừng trước b13 không hợp lệ")
         if (not isinstance(self.account_flow_mode, str) or
-                self.account_flow_mode not in {"create", "login", CHANGE_US_FROM_START}):
-            raise ToolError("Chế độ Amazon phải là Tạo tài khoản, Đăng nhập hoặc Đổi US từ đầu")
+                self.account_flow_mode not in {"create", "login", CHANGE_US_FROM_START, REG_BY_WEB}):
+            raise ToolError("Chế độ luồng không hợp lệ")
         if (not isinstance(self.login_followup, str) or
                 self.login_followup not in {"none", "address_and_card", "card_only"}):
             raise ToolError("Tùy chọn sau Đăng nhập không hợp lệ")

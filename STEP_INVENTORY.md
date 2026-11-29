@@ -77,6 +77,8 @@ Khi gặp `ProxyTestFailed` (Test Failed hoặc Country xác nhận khác US), r
 
 ## P06 — Start điện thoại và chờ slot
 
+**Reg bằng web 29/11/2026:** Settings có chế độ `Reg bằng web`, dùng P01–P06 chung và chỉ yêu cầu proxy. Sau Start, đợi xác nhận đúng Device ID và Profile ở trạng thái Running rồi đánh dấu `WEB_READY`, dừng trước P07 (Apps/tìm `z`); không mở ADB hay Amazon. Chế độ được lưu theo Profile trong registry để Tiếp tục/khôi phục không rẽ sang P07. Đây là mã và test mô phỏng, chưa thao tác trên Swarmote thật hoặc phiên tool đang mở.
+
 **Xếp cửa sổ 26/11/2026:** Khi cửa sổ điện thoại mới xuất hiện, tool xếp các cửa sổ Swarmote đang hiện trên cùng màn hình theo thứ tự số máy. Chỉ di chuyển cửa sổ Windows khi đủ chỗ, thu nhỏ nếu nhiều cửa sổ không còn vừa màn hình; bước Start, Device ID, ADB và luồng Amazon giữ nguyên. Cửa sổ khác, cửa sổ quản lý và máy đã thu nhỏ không được đưa vào bố cục. Xếp lỗi không chặn P07. Đã kiểm thử mô phỏng, chưa xếp trên phiên người dùng đang mở.
 
 **Sửa 26/11/2026:** Settings đặt N chỉ cho Máy 1–N tự Start khi Chạy mẻ; Profile của máy sau vẫn được tạo nhưng chờ người dùng bấm Tiếp tục. Máy trước Offline không tự mở máy kế tiếp. Nút Tiếp tục Start riêng đúng máy đã chọn, không tính vào N lượt tự Start; bộ điều phối không Start lại máy đó. Mỗi máy giữ Device ID riêng. Nếu nút Start chưa sẵn sàng trước khi gửi, đường tự Start của N máy đầu vẫn thử lại có hạn; lỗi sau khi đã gọi Start phải xác minh trạng thái, không gửi lặp. Đây là mã/test mô phỏng, chưa xác nhận phiên Swarmote đang mở đã nạp thay đổi.

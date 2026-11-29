@@ -8,7 +8,8 @@ from unittest.mock import patch
 from amazon_android.core import ToolError
 from amazon_android.profile_registry import ProfileRegistry
 from amazon_android.proxy_reserve import ProxyReserve
-from amazon_android.runner import AccountData, RunJob, run_batch
+from amazon_android.runner import AccountData, RunJob, run_batch, retry_preparation
+from amazon_android.settings import REG_BY_WEB
 from amazon_android.swarmote_desktop import (ProfileCreateNotSubmitted,
     ProfileCountryUnknown,
     ProfileManagerWindowError, ProfileNotFound, ProfileStartNotSubmitted,
@@ -56,7 +57,8 @@ class RunnerTests(unittest.TestCase):
                 hide_profile_creation=False, menu_ready=None, stop_after_step=None,
                 proxy_prefix_ready=None, create_result=None,
                 trace_preparation=False, manual_slots=None, manual_override=False,
-                 automatic_start_slots=None, take_spare_proxy=None):
+                 automatic_start_slots=None, take_spare_proxy=None,
+                 flow_mode="create"):
         events = []
         def shell(name, device_id, **kwargs):
             if trace_preparation:
@@ -106,8 +108,45 @@ class RunnerTests(unittest.TestCase):
                                manual_slots=manual_slots,
                                manual_override=manual_override,
                                 automatic_start_slots=automatic_start_slots,
-                                take_spare_proxy=take_spare_proxy)
+                                take_spare_proxy=take_spare_proxy,
+                                flow_mode=flow_mode)
         return result, events
+
+    def test_reg_by_web_stops_after_profile_is_running(self):
+        result, events = self.execute(self.jobs[:1], flow_mode=REG_BY_WEB,
+                                      trace_preparation=True)
+        self.assertEqual(result["web_ready"], 1)
+        self.assertEqual(result["menu_open"], 0)
+        self.assertEqual(self.calls, ["create:q1", "start:q1"])
+        self.assertEqual(self.registry.get("batch", 0)["stage"], "WEB_READY")
+        self.assertEqual(events[-1][2], "web_ready")
+
+    def test_reg_by_web_resumes_running_profile_without_app_actions(self):
+        item = self.registry.reserve("batch", 0, self.status, flow_mode=REG_BY_WEB)
+        self.existing.add(item["name"])
+        self.running.add(item["name"])
+        self.registry.mark("batch", 0, "READY", device_id="ACNq1",
+                           stage="PROFILE_CONFIRMED")
+        result, _ = self.execute(self.jobs[:1], flow_mode=REG_BY_WEB,
+                                 trace_preparation=True)
+        self.assertEqual(result["web_ready"], 1)
+        self.assertEqual(self.calls, [])
+
+    def test_reg_by_web_continue_does_not_install_app(self):
+        self.registry.reserve("batch", 0, self.status, flow_mode=REG_BY_WEB)
+        self.existing.add("q1")
+        self.registry.mark("batch", 0, "READY", device_id="ACNq1",
+                           stage="PROFILE_CONFIRMED")
+        events = []
+        with patch("amazon_android.runner.profile_status", self.status), \
+             patch("amazon_android.runner.start_profile", self.start), \
+             patch("amazon_android.runner.install_amazon", self.install):
+            retry_preparation(self.jobs[0], self.registry,
+                              lambda *event: events.append(event), self.stop,
+                              start_if_offline=True, flow_mode="create")
+        self.assertEqual(self.calls, ["start:q1"])
+        self.assertEqual(self.registry.get("batch", 0)["stage"], "WEB_READY")
+        self.assertEqual(events[-1][2], "web_ready")
 
     def test_two_running_slots_start_next_phone_when_one_closes(self):
         result, events = self.execute(start_group_size=2)

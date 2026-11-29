@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 
 from amazon_android.profile_registry import ProfileRegistry
+from amazon_android.settings import REG_BY_WEB
 from amazon_android.swarmote_desktop import ProfileNotFound, ProfileLookupError
 
 
@@ -11,6 +12,18 @@ def absent(name):
 
 
 class ProfileRegistryTests(unittest.TestCase):
+    def test_web_flow_mode_is_kept_and_completed_batch_is_not_resumed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profiles.json"
+            registry = ProfileRegistry(path)
+            registry.reserve("batch", 0, absent, flow_mode=REG_BY_WEB)
+            registry.mark("batch", 0, "READY", device_id="ACNq1",
+                          stage="PROFILE_CONFIRMED")
+            restored = ProfileRegistry(path).latest_resumable_batch()
+            self.assertEqual(restored[1][0]["flow_mode"], REG_BY_WEB)
+            registry.mark("batch", 0, "DONE", stage="WEB_READY")
+            self.assertIsNone(ProfileRegistry(path).latest_resumable_batch())
+
     def test_session_registry_does_not_write_or_advance_next_launch(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "profiles.json"

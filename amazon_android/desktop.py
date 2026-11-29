@@ -28,7 +28,7 @@ from .profile_registry import ProfileRegistry
 from .proxy_reserve import ProxyReserve, proxy_key
 from .registration import PHONE
 from .runner import AccountData, RunJob, run_batch, retry_preparation
-from .settings import CHANGE_US_FROM_START, AppSettings, load_settings, save_settings
+from .settings import CHANGE_US_FROM_START, REG_BY_WEB, AppSettings, load_settings, save_settings
 from .change_us_flow import build_change_us_steps
 from .swarmote_desktop import (
     ProxyConfig, open_adb_shell, profile_status,
@@ -69,7 +69,7 @@ def _automatic_resume_slots(items: list[dict], start_group_size: int = 12) -> li
     """Resume queued work after a restart; errors require an explicit Continue."""
     return [item["slot"] for item in items
             if item.get("state") in {"READY", "RUNNING"}
-            and item.get("stage") != "MENU_OPEN"]
+            and item.get("stage") not in {"MENU_OPEN", "WEB_READY"}]
 
 
 class Window:
@@ -161,6 +161,8 @@ class Window:
                 self.values[index]["profile_name"].set(item["name"])
                 if item["stage"] == "MENU_OPEN":
                     self.status[index] = (f"{item['name']} đã tới menu", "done")
+                elif item["stage"] == "WEB_READY":
+                    self.status[index] = (f"{item['name']} đã mở · dừng trước tải z", "web_ready")
                 elif item["state"] == "ERROR":
                     self.status[index] = (
                         f"Dừng tại {item['name']}: {item.get('last_error') or 'cần kiểm tra lại'}",
@@ -1251,6 +1253,8 @@ class Window:
                           f"Mẻ đã khóa · {active} máy · bấm Mẻ mới để nhập mẻ tiếp theo")
         elif issue:
             validation = issue
+        elif self.settings.account_flow_mode == REG_BY_WEB:
+            validation = f"✓ {active} máy đã phân bổ đúng · Reg bằng web chỉ cần proxy"
         else:
             validation = f"✓ {active} máy đã phân bổ đúng · thông tin Amazon chưa nhập vào app"
         self.validation_label.configure(
@@ -1317,9 +1321,9 @@ class Window:
         active = int(self.count.get())
         if self.draft.proxy_count and self.draft.proxy_count < active:
             return f"Cần ít nhất {active} proxy; hiện có {self.draft.proxy_count}"
-        if mode != CHANGE_US_FROM_START and self.draft.account_count == 0:
+        if mode not in {CHANGE_US_FROM_START, REG_BY_WEB} and self.draft.account_count == 0:
             return "Chưa có hàng Amazon nào; dán đủ thông tin cho mọi máy trước khi Chạy mẻ"
-        if mode != CHANGE_US_FROM_START and self.draft.account_count != active:
+        if mode not in {CHANGE_US_FROM_START, REG_BY_WEB} and self.draft.account_count != active:
             return f"Thông tin Amazon có {self.draft.account_count} hàng, cần {active}"
         for index in range(active):
             row = self.values[index]
@@ -1332,7 +1336,7 @@ class Window:
                             row["proxy_password"].get())
             except (ToolError, ValueError) as exc:
                 return f"Máy {index + 1}: {exc}"
-        if mode == CHANGE_US_FROM_START:
+        if mode in {CHANGE_US_FROM_START, REG_BY_WEB}:
             return ""
         required_account_keys = ("phone", "amazon_password", "full_name", "otp_url")
         account_rows = [any(self.values[i][key].get() for key in
@@ -1509,7 +1513,7 @@ class Window:
             if worker is not None and worker.is_alive():
                 event = self.phone_stop_after_step.get(index)
                 return event is not None and event.is_set()
-            return index in self.jobs and state != "menu_only" and (
+            return index in self.jobs and state not in {"menu_only", "web_ready"} and (
                 not self.running or state in {"error", "uncertain", "stopped",
                                               "retry_queued", "queued",
                                               "post_paused", "post_stopped"})
@@ -1640,12 +1644,14 @@ class Window:
         login_mode = tk.BooleanVar(value=self.settings.account_flow_mode == "login")
         change_us_mode = tk.BooleanVar(
             value=self.settings.account_flow_mode == CHANGE_US_FROM_START)
+        web_mode = tk.BooleanVar(value=self.settings.account_flow_mode == REG_BY_WEB)
         address_card = tk.BooleanVar(value=self.settings.login_followup == "address_and_card")
         card_only = tk.BooleanVar(value=self.settings.login_followup == "card_only")
 
         def select_login() -> None:
             if login_mode.get():
                 change_us_mode.set(False)
+                web_mode.set(False)
             else:
                 address_card.set(False)
                 card_only.set(False)
@@ -1664,6 +1670,7 @@ class Window:
                 other.set(False)
                 login_mode.set(True)
                 change_us_mode.set(False)
+                web_mode.set(False)
 
         ctk.CTkSwitch(
             card, text="Đăng nhập · thêm địa chỉ rồi thẻ",
@@ -1685,6 +1692,7 @@ class Window:
         def select_change_us() -> None:
             if change_us_mode.get():
                 login_mode.set(False)
+                web_mode.set(False)
                 address_card.set(False)
                 card_only.set(False)
 
@@ -1696,7 +1704,24 @@ class Window:
             progress_color=BLUE, button_color=WHITE,
             font=ctk.CTkFont("Segoe UI", 13, weight="normal"),
         ).pack(anchor="w", padx=22, pady=(14, 3))
-        self._label(card, "Tắt cả Đăng nhập và Đổi US: Tạo tài khoản.",
+        def select_web() -> None:
+            if web_mode.get():
+                login_mode.set(False)
+                change_us_mode.set(False)
+                address_card.set(False)
+                card_only.set(False)
+
+        ctk.CTkSwitch(
+            card, text="Reg bằng web · dừng sau khi mở Profile",
+            variable=web_mode, onvalue=True, offvalue=False,
+            command=select_web,
+            text_color=BODY, fg_color=BORDER,
+            progress_color=BLUE, button_color=WHITE,
+            font=ctk.CTkFont("Segoe UI", 13, weight="normal"),
+        ).pack(anchor="w", padx=22, pady=(14, 3))
+        self._label(card, "Chỉ cần proxy; dừng trước Apps/tìm z, không cài Amazon.",
+                    12, color=MUTED).pack(anchor="w", padx=22)
+        self._label(card, "Tắt Đăng nhập, Đổi US và Reg bằng web: Tạo tài khoản.",
                     12, color=MUTED).pack(anchor="w", padx=22)
         pause_before_b13 = tk.BooleanVar(value=self.settings.pause_before_b13)
         ctk.CTkSwitch(
@@ -1718,7 +1743,8 @@ class Window:
             try:
                 followup = ("address_and_card" if address_card.get() else
                             "card_only" if card_only.get() else "none")
-                flow_mode = (CHANGE_US_FROM_START if change_us_mode.get() else
+                flow_mode = (REG_BY_WEB if web_mode.get() else
+                             CHANGE_US_FROM_START if change_us_mode.get() else
                              "login" if login_mode.get() else "create")
                 updated = AppSettings(int(group_size.get()), hide_creation.get(),
                                       flow_mode, followup, pause_before_b13.get())
@@ -1728,7 +1754,8 @@ class Window:
                 return
             self.settings = updated
             dialog.destroy()
-            mode_label = ("Đổi US từ đầu · b1–b17" if updated.account_flow_mode == CHANGE_US_FROM_START
+            mode_label = ("Reg bằng web · dừng sau mở Profile" if updated.account_flow_mode == REG_BY_WEB
+                          else "Đổi US từ đầu · b1–b17" if updated.account_flow_mode == CHANGE_US_FROM_START
                           else "Đăng nhập + địa chỉ + thẻ" if updated.login_followup == "address_and_card"
                           else "Đăng nhập + thẻ" if updated.login_followup == "card_only"
                           else "Đăng nhập" if updated.account_flow_mode == "login"
@@ -1829,6 +1856,10 @@ class Window:
             return
         item = (self.registry.get(self.jobs[index].batch_id, index)
                 if index in self.jobs and self.registry is not None else None)
+        if item is not None and item.get("stage") == "WEB_READY":
+            self.status[index] = (f"{item['name']} đã mở · dừng trước tải z", "web_ready")
+            self._refresh_devices()
+            return
         job = self.jobs.get(index)
         if ((item is None and job is not None and getattr(job, "proxy", None) is not None) or
                 (item is not None and item.get("stage") == "RESERVED" and
@@ -1891,7 +1922,9 @@ class Window:
         self.status[index] = (f"Máy {index + 1} đang tiếp tục ngay", "running")
         context = {"registry": self.registry, "events": self.events, "stop": self.cancel,
                    "serials": self.phone_serials, "opened": self.menu_opened_at,
-                   "phone_stop": self.phone_stop_after_step[index]}
+                   "phone_stop": self.phone_stop_after_step[index],
+                   "mode": getattr(self, "run_flow_mode",
+                                   getattr(getattr(self, "settings", None), "account_flow_mode", "create"))}
         worker = threading.Thread(target=self._run_preparation_retry,
                                   args=(job, context), daemon=True)
         workers[index] = worker
@@ -1914,7 +1947,9 @@ class Window:
                    "hide": self.run_hide_profile_creation,
                    "phone_stops": {index: self.phone_stop_after_step[index]},
                    "final_index": -2, "manual_slots": self.manual_slots,
-                   "manual_override": True}
+                   "manual_override": True,
+                   "mode": getattr(self, "run_flow_mode",
+                                   getattr(getattr(self, "settings", None), "account_flow_mode", "create"))}
         worker = threading.Thread(target=self._run, args=([job], context), daemon=True)
         self.preparation_retry_workers[index] = worker
         self._refresh_devices()
@@ -1931,7 +1966,8 @@ class Window:
             retry_preparation(job, context["registry"], emit, context["stop"],
                 menu_ready=lambda index, _name, _device, serial:
                     context["serials"].__setitem__(index, serial),
-                stop_after_step=context["phone_stop"], start_if_offline=True)
+                stop_after_step=context["phone_stop"], start_if_offline=True,
+                flow_mode=context.get("mode", "create"))
         except Exception as exc:
             stopped = context["stop"].is_set() or context["phone_stop"].is_set()
             reason = str(exc) if isinstance(exc, ToolError) else type(exc).__name__
@@ -2245,7 +2281,8 @@ class Window:
                         values["phone"].strip(), values["full_name"].strip(),
                         values["amazon_password"], values["otp_url"].strip(),
                         values["card"].strip(),
-                    ) if values["phone"] else None)
+                    ) if values["phone"] and self.settings.account_flow_mode != REG_BY_WEB
+                      else None)
                     self.jobs[index] = RunJob(index, self.draft.batch_id, proxy,
                                               account=account)
                 self.draft.locked = True
@@ -2262,6 +2299,9 @@ class Window:
         self.running = True
         self.run_group_size = self.settings.start_group_size
         self.run_hide_profile_creation = self.settings.hide_profile_creation
+        existing = self.registry.get(jobs[0].batch_id, jobs[0].index)
+        self.run_flow_mode = (existing.get("flow_mode", self.settings.account_flow_mode)
+                              if existing else self.settings.account_flow_mode)
         self.cancel.clear()
         for index in indices:
             self.phone_stop_after_step.setdefault(index, threading.Event()).clear()
@@ -2280,7 +2320,8 @@ class Window:
                    "phone_stops": self.phone_stop_after_step,
                    "manual_slots": self.manual_slots,
                    "manual_override": manual_override,
-                   "automatic_start_slots": None}
+                   "automatic_start_slots": None,
+                   "mode": self.run_flow_mode}
         self.batch_worker = threading.Thread(target=self._run, args=(jobs, context), daemon=True)
         self.batch_worker.start()
 
@@ -2293,7 +2334,11 @@ class Window:
             "group": self.run_group_size, "hide": self.run_hide_profile_creation,
             "phone_stops": self.phone_stop_after_step,
             "manual_slots": getattr(self, 'manual_slots', set()),
-            "automatic_start_slots": None}
+            "automatic_start_slots": None,
+            "mode": getattr(self, "run_flow_mode",
+                            getattr(getattr(self, "settings", None), "account_flow_mode", "create"))}
+        context.setdefault("mode", getattr(self, "run_flow_mode",
+                                           getattr(getattr(self, "settings", None), "account_flow_mode", "create")))
         initialized = False
         message = "Mẻ đã kết thúc"
         final_state = "finished"
@@ -2333,11 +2378,14 @@ class Window:
                 manual_override=context.get("manual_override", False),
                 automatic_start_slots=context.get("automatic_start_slots"),
                 take_spare_proxy=take_spare if reserve is not None else None,
+                flow_mode=context["mode"],
             )
-            message = (f"Mẻ kết thúc: {summary['menu_open']} tới menu · "
+            completed = (f"{summary.get('web_ready', 0)} Profile đã mở" if context["mode"] == REG_BY_WEB
+                         else f"{summary['menu_open']} tới menu")
+            message = (f"Mẻ kết thúc: {completed} · "
                        f"{summary['error']} lỗi · {summary['stopped']} dừng"
                        " · bấm trạng thái để xem lỗi" if summary["error"] else
-                       f"Mẻ kết thúc: {summary['menu_open']} tới menu · 0 lỗi · "
+                       f"Mẻ kết thúc: {completed} · 0 lỗi · "
                        f"{summary['stopped']} dừng")
             final_state = "error" if summary["error"] else "finished"
         except Exception as exc:

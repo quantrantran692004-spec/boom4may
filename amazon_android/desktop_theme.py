@@ -94,7 +94,7 @@ STATES = {
 
 
 def state_style(state):
-    if state in {"done", "post_done"}:
+    if state in {"done", "post_done", "web_ready"}:
         return STATES["success"]
     if state in {"error", "uncertain", "post_paused"}:
         return STATES["error"]
@@ -110,7 +110,8 @@ def state_style(state):
 def status_title(state):
     """Short presentation label; the original message is always kept separately."""
     return {
-        "done": "Đã tới menu", "post_done": "Hoàn tất", "error": "Cần kiểm tra",
+        "done": "Đã tới menu", "web_ready": "Profile đã mở",
+        "post_done": "Hoàn tất", "error": "Cần kiểm tra",
         "uncertain": "Chưa xác định", "post_paused": "Cần kiểm tra",
         "stopped": "Đã dừng", "post_stopped": "Đã dừng", "stop_requested": "Đang dừng",
         "queued": "Đang chờ", "retry_queued": "Chờ tiếp tục", "resume_queued": "Đang nối lại",

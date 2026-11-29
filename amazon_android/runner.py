@@ -15,6 +15,7 @@ from .cloud import CloudPhone, open_amazon
 from .core import ToolError
 from .home_menu import open_home_menu
 from .profile_registry import ProfileRegistry
+from .settings import REG_BY_WEB
 from .swarmote_desktop import (
     ProfileCreateNotSubmitted, ProfileManagerWindowError, ProfileNotFound,
     ProxyTestFailed, ProfileStartNotSubmitted,
@@ -57,13 +58,17 @@ def _phone_preparation_lock(job):
 
 
 def retry_preparation(job, registry, emit, stop, menu_ready=None, stop_after_step=None,
-                      start_if_offline=False):
+                      start_if_offline=False, flow_mode="create"):
     """Resume a confirmed phone independently of other phones being prepared."""
     with _phone_preparation_lock(job):
         if stop.is_set() or (stop_after_step is not None and stop_after_step.is_set()):
             emit(job.index, "Đã dừng nối lại máy", "stopped", None)
             return
         item = registry.get(job.batch_id, job.index)
+        flow_mode = item.get("flow_mode", flow_mode) if item else flow_mode
+        if item and item.get("stage") == "WEB_READY":
+            emit(job.index, f"{item['name']} đã mở · dừng trước tải z", "web_ready", item["name"])
+            return
         if (item and not item.get("device_id") and item.get("stage") in
                 {"PROFILE_CONFIRMED", "STARTED", "APP_INSTALLED", "MENU_OPEN"}
                 and item.get("state") != "UNCERTAIN"):
@@ -89,6 +94,9 @@ def retry_preparation(job, registry, emit, stop, menu_ready=None, stop_after_ste
                 if (started.get("device_id") != item["device_id"] or
                         started.get("state") not in {"Starting", "Running"}):
                     raise ToolError("Start thủ công chưa xác nhận đúng Device ID")
+        if flow_mode == REG_BY_WEB:
+            return _wait_for_web_profile(job, item["name"], item["device_id"],
+                                         registry, emit, stop, stop_after_step)
         if item["stage"] == "MENU_OPEN":
             shell = open_adb_shell(item["name"], item["device_id"], stop=stop)
             if stop.is_set() or (stop_after_step is not None and stop_after_step.is_set()):
@@ -123,6 +131,37 @@ def _start_and_confirm(name, device_id, stop):
             if attempt < 2:
                 stop.wait(0.5)
         raise original
+
+
+def _wait_for_web_profile(job, name, device_id, registry, emit, stop,
+                          stop_after_step=None) -> str:
+    """Finish the web registration prefix only after Swarmote reports Running."""
+    with _phone_preparation_lock(job):
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            if stop.is_set() or (stop_after_step is not None and stop_after_step.is_set()):
+                registry.mark(job.batch_id, job.index, "STOPPED")
+                emit(job.index, f"Đã dừng trước khi xác nhận mở {name}", "stopped", name)
+                return "stopped"
+            try:
+                state = profile_status(name)
+                if state.get("device_id") != device_id:
+                    raise ToolError(f"{name}: Device ID đã đổi; dừng trước bước web")
+                if state.get("state") == "Running":
+                    registry.mark(job.batch_id, job.index, "DONE", stage="WEB_READY")
+                    emit(job.index, f"{name} đã mở · dừng trước tải z", "web_ready", name)
+                    return "web_ready"
+            except ToolError as exc:
+                if "Device ID đã đổi" in str(exc):
+                    registry.mark(job.batch_id, job.index, "ERROR", error=str(exc))
+                    emit(job.index, f"Dừng tại {name}: {exc}", "error", name)
+                    return "error"
+            stop.wait(1)
+        registry.mark(job.batch_id, job.index, "ERROR",
+                      error="Đã gửi Start nhưng chưa xác nhận Profile Running")
+        emit(job.index, f"{name}: chưa xác nhận Profile Running; bấm Tiếp tục sau khi kiểm tra",
+             "error", name)
+        return "error"
 
 
 def _prepare_phone(job: RunJob, name: str, device_id: str,
@@ -247,11 +286,12 @@ def run_batch(jobs: list[RunJob], registry: ProfileRegistry,
               manual_slots: set[tuple[str, int]] | None = None,
               manual_override: bool = False,
                automatic_start_slots: frozenset[int] | None = None,
-               take_spare_proxy: TakeSpareProxy | None = None) -> dict[str, int]:
+               take_spare_proxy: TakeSpareProxy | None = None,
+               flow_mode: str = "create") -> dict[str, int]:
     """Create serially and keep the configured number of phones Running."""
     if not 1 <= start_group_size <= 12:
         raise ToolError("Số máy tự Start phải từ 1 đến 12")
-    summary = {"created": 0, "menu_open": 0, "error": 0, "stopped": 0}
+    summary = {"created": 0, "menu_open": 0, "web_ready": 0, "error": 0, "stopped": 0}
     waiting: deque[tuple[RunJob, str, str]] = deque()
     active: dict[str, dict] = {}  # Starting phones reserve a slot until Running.
     futures = []
@@ -417,9 +457,14 @@ def run_batch(jobs: list[RunJob], registry: ProfileRegistry,
                 if item and item["stage"] != "APP_INSTALLED":
                     registry.mark(job.batch_id, job.index, "READY", stage="STARTED")
                 emit(job.index, f"Đã gửi Start · {name} đang mở", "started", name)
-                future = pool.submit(_prepare_phone, job, name, device_id,
-                                     registry, emit, stop, menu_ready,
-                                     stop_after_step.get(job.index) if stop_after_step else None)
+                web = item and item.get("flow_mode", flow_mode) == REG_BY_WEB
+                future = (pool.submit(_wait_for_web_profile, job, name, device_id,
+                                      registry, emit, stop,
+                                      stop_after_step.get(job.index) if stop_after_step else None)
+                          if web else
+                          pool.submit(_prepare_phone, job, name, device_id,
+                                      registry, emit, stop, menu_ready,
+                                      stop_after_step.get(job.index) if stop_after_step else None))
                 futures.append(future)
                 future_by_name[name] = future
 
@@ -436,7 +481,8 @@ def run_batch(jobs: list[RunJob], registry: ProfileRegistry,
                 continue
             item = None
             try:
-                item = registry.reserve(job.batch_id, job.index, visible_lookup)
+                item = registry.reserve(job.batch_id, job.index, visible_lookup,
+                                        flow_mode=flow_mode)
                 name = item["name"]
                 emit(job.index, f"Đang kiểm tra {name}", "running", name)
                 if item["state"] == "UNCERTAIN":
@@ -532,6 +578,11 @@ def run_batch(jobs: list[RunJob], registry: ProfileRegistry,
                 if requested(job):
                     stop_job(job, name, "sau khi xác nhận Profile")
                     continue
+                web = item.get("flow_mode", flow_mode) == REG_BY_WEB
+                if item["stage"] == "WEB_READY":
+                    emit(job.index, f"{name} đã mở · dừng trước tải z", "web_ready", name)
+                    summary["web_ready"] += 1
+                    continue
                 if item["stage"] == "MENU_OPEN":
                     if found["state"] != "Running":
                         emit(job.index,
@@ -558,9 +609,13 @@ def run_batch(jobs: list[RunJob], registry: ProfileRegistry,
                 if found["state"] == "Running":
                     active[name] = {"device_id": device_id, "seen_running": True,
                                     "slot": job.index, "batch_id": job.batch_id}
-                    future = pool.submit(_prepare_phone, job, name, device_id,
-                                         registry, emit, stop, menu_ready,
-                                         stop_after_step.get(job.index) if stop_after_step else None)
+                    future = (pool.submit(_wait_for_web_profile, job, name, device_id,
+                                          registry, emit, stop,
+                                          stop_after_step.get(job.index) if stop_after_step else None)
+                              if web else
+                              pool.submit(_prepare_phone, job, name, device_id,
+                                          registry, emit, stop, menu_ready,
+                                          stop_after_step.get(job.index) if stop_after_step else None))
                     futures.append(future)
                     future_by_name[name] = future
                 else:

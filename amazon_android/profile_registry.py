@@ -56,7 +56,7 @@ class ProfileRegistry:
 
     def latest_resumable_batch(self) -> tuple[str, list[dict]] | None:
         """Resume only batches whose Profiles were already confirmed in Swarmote."""
-        allowed = {"PROFILE_CONFIRMED", "STARTED", "APP_INSTALLED", "MENU_OPEN"}
+        allowed = {"PROFILE_CONFIRMED", "STARTED", "APP_INSTALLED", "MENU_OPEN", "WEB_READY"}
         with self._lock:
             batch_ids = list(dict.fromkeys(
                 item["batch_id"] for item in self.data["items"].values()))
@@ -70,7 +70,7 @@ class ProfileRegistry:
                 return None
             if [item["slot"] for item in items] != list(range(len(items))):
                 return None
-            if all(item.get("stage") == "MENU_OPEN" for item in items):
+            if all(item.get("stage") in {"MENU_OPEN", "WEB_READY"} for item in items):
                 return None
             if all(item.get("stage") in allowed and item.get("device_id")
                    for item in items):
@@ -81,7 +81,8 @@ class ProfileRegistry:
         """The twelve positions always map to q1..q12 in a new batch."""
         return [f"q{slot}" for slot in range(1, count + 1)]
 
-    def reserve(self, batch_id: str, slot: int, lookup: Callable[[str], dict]) -> dict:
+    def reserve(self, batch_id: str, slot: int, lookup: Callable[[str], dict],
+                flow_mode: str | None = None) -> dict:
         """Reserve an unused qN, skipping names already visible in Swarmote."""
         key = f"{batch_id}:{slot}"
         with self._lock:
@@ -95,6 +96,8 @@ class ProfileRegistry:
                 item = {"name": name, "batch_id": batch_id,
                         "slot": slot, "state": "READY", "stage": "RESERVED",
                         "device_id": None}
+                if flow_mode is not None:
+                    item["flow_mode"] = flow_mode
                 self.data["items"][key] = item
                 self._save()
                 return dict(item)

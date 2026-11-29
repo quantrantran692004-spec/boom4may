@@ -8,7 +8,7 @@ from amazon_android.desktop import Window, _automatic_resume_slots
 from amazon_android.batch_state import BatchDraft
 from amazon_android.runner import AccountData, RunJob
 from amazon_android.post_menu import PostMenuStep
-from amazon_android.settings import CHANGE_US_FROM_START, AppSettings
+from amazon_android.settings import CHANGE_US_FROM_START, REG_BY_WEB, AppSettings
 
 
 class DesktopResumeTests(unittest.TestCase):
@@ -60,6 +60,17 @@ class DesktopResumeTests(unittest.TestCase):
         self.assertEqual(window._input_issue(), "")
         window.settings = AppSettings()
         self.assertIn("Chưa có hàng Amazon", window._input_issue())
+
+    def test_reg_by_web_requires_only_proxy_rows(self):
+        window = Window.__new__(Window)
+        window.settings = AppSettings(account_flow_mode=REG_BY_WEB)
+        window.registry = Mock()
+        window.draft = BatchDraft(proxy_count=1, account_count=0)
+        window.count = Mock(get=Mock(return_value="1"))
+        window.values = [{key: Mock(get=Mock(return_value=value)) for key, value in {
+            "host": "proxy.example", "port": "1001", "username": "user",
+            "proxy_password": "secret"}.items()}]
+        self.assertEqual(window._input_issue(), "")
 
     def test_change_us_flow_builds_separate_b1_to_b17_without_amazon_rows(self):
         window = Window.__new__(Window)

@@ -42,9 +42,9 @@
     "semantic_hash": ""
   },
   "amazon_android/desktop.py": {
-    "mtime": 1795871924.4408352,
-    "seen": 1795872398.3531804,
-    "ast_hash": "74dac7dfcb408db3a44fe382c291c745",
+    "mtime": 1795913081.686554,
+    "seen": 1795913222.3571494,
+    "ast_hash": "95ae0cc2af7945bb00a6fdb12bc628f0",
     "semantic_hash": ""
   },
   "amazon_android/home_menu.py": {
@@ -66,9 +66,9 @@
     "semantic_hash": ""
   },
   "amazon_android/profile_registry.py": {
-    "mtime": 1795692477.7643874,
-    "seen": 1795871536.2350519,
-    "ast_hash": "74d66afe163634380b9e3eaa96036564",
+    "mtime": 1795912682.9662375,
+    "seen": 1795912956.7738473,
+    "ast_hash": "566fd1ca868204a844631b97354d9d5a",
     "semantic_hash": ""
   },
   "amazon_android/q1_flow.py": {
@@ -84,15 +84,15 @@
     "semantic_hash": ""
   },
   "amazon_android/runner.py": {
-    "mtime": 1795871206.8361337,
-    "seen": 1795871536.2350519,
-    "ast_hash": "7b63c6b76fa7d753c8eb794859ceb698",
+    "mtime": 1795912714.2393835,
+    "seen": 1795912956.7738473,
+    "ast_hash": "4ef1312d7b15b8c0c08ca333a8cbb59d",
     "semantic_hash": ""
   },
   "amazon_android/settings.py": {
-    "mtime": 1795871922.954163,
-    "seen": 1795872398.3531804,
-    "ast_hash": "3f2c6b467de48dd833966e1deb6b2ae4",
+    "mtime": 1795912682.965239,
+    "seen": 1795912956.7738473,
+    "ast_hash": "ccbd949c0d2a4fe42774b4516e728635",
     "semantic_hash": ""
   },
   "amazon_android/setup.py": {
@@ -144,9 +144,9 @@
     "semantic_hash": ""
   },
   "tests/test_desktop_resume.py": {
-    "mtime": 1795871953.3228414,
-    "seen": 1795872398.3531804,
-    "ast_hash": "235fac9d9c681da7c71a77546407dcc9",
+    "mtime": 1795912658.7766418,
+    "seen": 1795912956.7738473,
+    "ast_hash": "0c8762bdaca06afce81810a20a4df875",
     "semantic_hash": ""
   },
   "tests/test_home_menu.py": {
@@ -168,9 +168,9 @@
     "semantic_hash": ""
   },
   "tests/test_profile_registry.py": {
-    "mtime": 1795692478.02371,
-    "seen": 1795871536.2350519,
-    "ast_hash": "4d661d149f825b495e6e562562c00e58",
+    "mtime": 1795912658.7766418,
+    "seen": 1795912956.7738473,
+    "ast_hash": "0b181446075ce963be757579b71351a7",
     "semantic_hash": ""
   },
   "tests/test_q1_flow.py": {
@@ -186,15 +186,15 @@
     "semantic_hash": ""
   },
   "tests/test_runner.py": {
-    "mtime": 1795871174.5040467,
-    "seen": 1795871536.2350519,
-    "ast_hash": "3a053250c0983f62c2317e71ec311b77",
+    "mtime": 1795912865.6950552,
+    "seen": 1795912956.7738473,
+    "ast_hash": "cc2d020ee4e4502164f67e5f6bf31a6b",
     "semantic_hash": ""
   },
   "tests/test_settings.py": {
-    "mtime": 1795871875.2913654,
-    "seen": 1795872398.3531804,
-    "ast_hash": "f295613e5f5e25f411930f5f67ef589f",
+    "mtime": 1795912658.7756436,
+    "seen": 1795912956.7738473,
+    "ast_hash": "0e36ffaee1a23af85fd6f4637be04d4e",
     "semantic_hash": ""
   },
   "tests/test_swarmote_batch_start.py": {
@@ -258,9 +258,9 @@
     "semantic_hash": ""
   },
   "PROJECT_HANDOFF.md": {
-    "mtime": 1795912315.4230113,
-    "seen": 1795912348.443139,
-    "ast_hash": "97c9a6a1eebce700785bad29ad5f096a",
+    "mtime": 1795912908.812847,
+    "seen": 1795912956.7738473,
+    "ast_hash": "5e0b70dac2f07c706349f142693624fc",
     "semantic_hash": ""
   },
   "Q1_FLOW.md": {
@@ -348,9 +348,9 @@
     "semantic_hash": ""
   },
   "STEP_INVENTORY.md": {
-    "mtime": 1795912124.5750072,
-    "seen": 1795912348.443139,
-    "ast_hash": "e4a8c30cdf3bd1e9774f95215c237759",
+    "mtime": 1795912895.1575284,
+    "seen": 1795912956.7738473,
+    "ast_hash": "018a6a5b4afb8dc63ee2f3a34ee62c3f",
     "semantic_hash": ""
   },
   "amazon_android/account_flow.py": {
@@ -1668,9 +1668,9 @@
     "semantic_hash": ""
   },
   "amazon_android/desktop_theme.py": {
-    "mtime": 1795868960.6270611,
-    "seen": 1795871536.2350519,
-    "ast_hash": "ac80a3eb4bdb5350b537daaa68337caa",
+    "mtime": 1795912779.123713,
+    "seen": 1795912956.7738473,
+    "ast_hash": "eca2715ea028fe48fae0e53f737db37c",
     "semantic_hash": ""
   },
   "amazon_android/assets/icons/activity.png": {
