@@ -42,9 +42,9 @@
     "semantic_hash": ""
   },
   "amazon_android/desktop.py": {
-    "mtime": 1795915197.9926,
-    "seen": 1795915212.2572265,
-    "ast_hash": "97e7c6518d327bb6fd234a4a98321d29",
+    "mtime": 1795915951.2539444,
+    "seen": 1795916129.8462908,
+    "ast_hash": "77a40cb223db0d96d53a26d0aad05c01",
     "semantic_hash": ""
   },
   "amazon_android/home_menu.py": {
@@ -102,9 +102,9 @@
     "semantic_hash": ""
   },
   "amazon_android/swarmote_desktop.py": {
-    "mtime": 1795871206.078141,
-    "seen": 1795871536.2350519,
-    "ast_hash": "8b338a5f1cf8ba9592840e5eafb1a527",
+    "mtime": 1795915950.543557,
+    "seen": 1795916129.8462908,
+    "ast_hash": "3d7f99db613b88b50fc72f18fdfd2d38",
     "semantic_hash": ""
   },
   "pyproject.toml": {
@@ -144,9 +144,9 @@
     "semantic_hash": ""
   },
   "tests/test_desktop_resume.py": {
-    "mtime": 1795914983.286203,
-    "seen": 1795915179.8113673,
-    "ast_hash": "5560a89e0b806aa57ec3b4b4a4b9af0c",
+    "mtime": 1795915982.0929117,
+    "seen": 1795916129.8462908,
+    "ast_hash": "9aca491035527f870162e5149f1f154e",
     "semantic_hash": ""
   },
   "tests/test_home_menu.py": {
@@ -204,9 +204,9 @@
     "semantic_hash": ""
   },
   "tests/test_swarmote_install.py": {
-    "mtime": 1795692478.0306904,
-    "seen": 1795871536.2350519,
-    "ast_hash": "011ace562c9780ab1b8c1364f80248e6",
+    "mtime": 1795915981.3225534,
+    "seen": 1795916129.8462908,
+    "ast_hash": "2be6126ce071be5aa13a79f047edd524",
     "semantic_hash": ""
   },
   "tests/test_swarmote_navigation.py": {
@@ -258,9 +258,9 @@
     "semantic_hash": ""
   },
   "PROJECT_HANDOFF.md": {
-    "mtime": 1795914893.388549,
-    "seen": 1795915179.8113673,
-    "ast_hash": "55b8f9d6ffcfa7109d734a1be0afede6",
+    "mtime": 1795916030.2846675,
+    "seen": 1795916129.8462908,
+    "ast_hash": "7a0c854e9de1fb28b88c9d3303331c36",
     "semantic_hash": ""
   },
   "Q1_FLOW.md": {
@@ -348,9 +348,9 @@
     "semantic_hash": ""
   },
   "STEP_INVENTORY.md": {
-    "mtime": 1795914893.386553,
-    "seen": 1795915179.8113673,
-    "ast_hash": "386480d0114d16b3616322e1bf64e578",
+    "mtime": 1795916029.5480814,
+    "seen": 1795916129.8462908,
+    "ast_hash": "e5750dfcdeb18c719b47837f80c0dc3c",
     "semantic_hash": ""
   },
   "amazon_android/account_flow.py": {
@@ -2196,15 +2196,15 @@
     "semantic_hash": ""
   },
   "amazon_android/web_reg_flow.py": {
-    "mtime": 1795915143.216708,
-    "seen": 1795915179.8113673,
-    "ast_hash": "8fc7303c7a1d56db149d50a3eca373e8",
+    "mtime": 1795915926.394977,
+    "seen": 1795916129.8462908,
+    "ast_hash": "bad0a33bcc3e46923858b6ddbfbdb6d6",
     "semantic_hash": ""
   },
   "tests/test_web_reg_flow.py": {
-    "mtime": 1795915151.5164695,
-    "seen": 1795915179.8113673,
-    "ast_hash": "e98c7dbc61f1b13d8e6d476ea307074d",
+    "mtime": 1795915980.598627,
+    "seen": 1795916129.8462908,
+    "ast_hash": "dfe60307dc1797f9c8bc4d7abcabbde4",
     "semantic_hash": ""
   }
 }

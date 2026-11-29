@@ -35,11 +35,13 @@ class DesktopResumeTests(unittest.TestCase):
         job = RunJob(0, "batch", None)
         with patch("amazon_android.desktop.retry_preparation") as resume, \
              patch("amazon_android.desktop.open_adb_shell",
-                   return_value={"serial": "127.0.0.1:5001"}) as shell:
+                   return_value={"serial": "127.0.0.1:5001"}) as shell, \
+             patch("amazon_android.desktop.collapse_terminal_panel") as collapse:
             window._run_web_connect(job, context)
         self.assertEqual(serials, {0: "127.0.0.1:5001"})
         shell.assert_called_once()
         self.assertEqual(shell.call_args.args[:2], ("q1", "ACNq1"))
+        collapse.assert_called_once_with("q1", "ACNq1", stop=context["stop"])
         self.assertEqual(events.get_nowait()[2], "web_connected")
         self.assertTrue(resume.called)
 

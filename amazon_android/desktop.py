@@ -32,7 +32,7 @@ from .settings import CHANGE_US_FROM_START, REG_BY_WEB, AppSettings, load_settin
 from .change_us_flow import build_change_us_steps
 from .web_reg_flow import build_web_reg_steps, resume_web_index
 from .swarmote_desktop import (
-    ProxyConfig, open_adb_shell, profile_status,
+    ProxyConfig, collapse_terminal_panel, open_adb_shell, profile_status,
 )
 
 
@@ -2149,6 +2149,7 @@ class Window:
                 raise ToolError("Đã dừng trước khi nối Browser")
             item = context["registry"].get(job.batch_id, job.index)
             shell = open_adb_shell(item["name"], item["device_id"], stop=context["stop"])
+            collapse_terminal_panel(item["name"], item["device_id"], stop=context["stop"])
             if context["stop"].is_set() or context["phone_stop"].is_set():
                 raise ToolError("Đã dừng sau khi nối ADB")
             context["serials"][job.index] = shell["serial"]

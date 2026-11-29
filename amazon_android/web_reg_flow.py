@@ -231,6 +231,11 @@ def resume_web_index(phone, stop, state):
     """Use the live page when Continue follows a manual repair."""
     nodes = _snapshot(phone, stop)
     page = _page(nodes)
+    if page in {"BROWSER", "UNKNOWN"}:
+        # Android's native tree can lag behind the page visible in Browser.
+        visual_page = _page(_visual(phone, stop))
+        if visual_page != "UNKNOWN":
+            page = visual_page
     mapping = {"HOME": 0, "BROWSER": 1, "AMAZON_HOME": 2,
                "PHONE": 3, "PHONE_FILLED": 4, "NEW": 4,
                "NAME": 5, "NAME_FILLED": 6, "OTP": 7, "OTP_FILLED": 8}
@@ -298,18 +303,34 @@ def build_web_reg_steps(phone, state, on_otp=lambda _code: None,
         if stop.wait(.35):
             raise WebStepBlocked("Đã dừng trước khi mở amazon.com")
         cloud_adb(phone, "shell", "input", "keyevent", "KEYCODE_ENTER", timeout=6)
-        _wait_page(phone, stop, {"AMAZON_HOME", "PHONE", "PHONE_FILLED"},
-                   "amazon.com", seconds=55)
 
     def b3(job, deadline, stop):
-        nodes = _wait_page(phone, stop, {"AMAZON_HOME", "PHONE", "PHONE_FILLED", "NEW",
-                                         "NAME", "NAME_FILLED", "OTP", "OTP_FILLED"},
-                           "Amazon", seconds=50)
-        if _page(nodes) != "AMAZON_HOME":
-            return
-        _tap(phone, _target(phone, nodes, stop, "Sign in"))
-        _wait_page(phone, stop, {"PHONE", "PHONE_FILLED", "NEW", "NAME", "NAME_FILLED",
-                                 "OTP", "OTP_FILLED"}, "form SĐT", seconds=45)
+        until = time.monotonic() + 50
+        while time.monotonic() < until:
+            if stop.is_set():
+                raise WebStepBlocked("Đã dừng máy này")
+            nodes = _snapshot(phone, stop)
+            if _page(nodes) in {"PHONE", "PHONE_FILLED", "NEW", "NAME",
+                                "NAME_FILLED", "OTP", "OTP_FILLED"}:
+                return
+            sign_in = _find(nodes, "Sign in")
+            amazon = any("search amazon" in _text(node).casefold() or
+                         "amazon.com" in _text(node).casefold()
+                         for node in nodes if _visible(node))
+            if sign_in is None or not amazon:
+                nodes = _visual(phone, stop)
+                if _page(nodes) in {"PHONE", "PHONE_FILLED", "NEW", "NAME",
+                                    "NAME_FILLED", "OTP", "OTP_FILLED"}:
+                    return
+                sign_in = _find(nodes, "Sign in")
+                amazon = any("search amazon" in _text(node).casefold() or
+                             "amazon.com" in _text(node).casefold()
+                             for node in nodes if _visible(node))
+            if sign_in is not None and amazon:
+                _tap(phone, sign_in)
+                return
+            stop.wait(.5)
+        raise WebStepBlocked("Chưa thấy nút Sign in trên Amazon; kiểm tra màn rồi Tiếp tục")
 
     def b4(job, deadline, stop):
         _account(job)

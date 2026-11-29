@@ -33,6 +33,11 @@ def otp_page(value=""):
             node("Create your Amazon account", 225)]
 
 
+def amazon_home():
+    return [node("https://www.amazon.com/", 35), node("Sign in ›", 150),
+            node("Search Amazon", 215)]
+
+
 class WebRegFlowTests(unittest.TestCase):
     def setUp(self):
         self.phone = CloudPhone("127.0.0.1:5001")
@@ -74,6 +79,34 @@ class WebRegFlowTests(unittest.TestCase):
              patch("amazon_android.web_reg_flow.cloud_adb") as adb:
             self.steps[0].action(self.job, AttemptDeadline(90), self.stop)
         self.assertEqual(adb.call_args.args[-2:], ("195", "800"))
+
+    def test_b2_finishes_after_enter_without_waiting_for_page_classifier(self):
+        browser = [node("https://www.google.com/", 35,
+                        kind="android.widget.EditText")]
+        with patch("amazon_android.web_reg_flow._snapshot", return_value=browser), \
+             patch("amazon_android.web_reg_flow._tap"), \
+             patch("amazon_android.web_reg_flow.type_characters"), \
+             patch("amazon_android.web_reg_flow.cloud_adb") as adb, \
+             patch("amazon_android.web_reg_flow._wait_page") as wait_page:
+            self.steps[1].action(self.job, AttemptDeadline(90), self.stop)
+        wait_page.assert_not_called()
+        self.assertEqual(adb.call_args.args[-1], "KEYCODE_ENTER")
+
+    def test_b3_taps_visible_amazon_sign_in_without_next_page_condition(self):
+        browser = [node("https://www.google.com/", 35)]
+        with patch("amazon_android.web_reg_flow._snapshot", return_value=browser), \
+             patch("amazon_android.web_reg_flow._visual", return_value=amazon_home()), \
+             patch("amazon_android.web_reg_flow._tap") as tap, \
+             patch("amazon_android.web_reg_flow._wait_page") as wait_page:
+            self.steps[2].action(self.job, AttemptDeadline(90), self.stop)
+        self.assertEqual(tap.call_args.args[1]["text"], "Sign in ›")
+        wait_page.assert_not_called()
+
+    def test_continue_uses_visible_amazon_page_when_native_tree_lags(self):
+        with patch("amazon_android.web_reg_flow._snapshot",
+                   return_value=[node("https://www.google.com/", 35)]), \
+             patch("amazon_android.web_reg_flow._visual", return_value=amazon_home()):
+            self.assertEqual(resume_web_index(self.phone, self.stop, self.state), 2)
 
     def test_b9_taps_yellow_button_without_post_submit_screen_condition(self):
         with patch("amazon_android.web_reg_flow._wait_page", return_value=otp_page("123456")), \

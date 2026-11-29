@@ -2,7 +2,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from amazon_android.swarmote_desktop import install_amazon, show_apps, collapse_apps_panel
+from amazon_android.swarmote_desktop import (install_amazon, show_apps,
+                                              collapse_apps_panel, collapse_terminal_panel)
 
 
 class FakeControl:
@@ -36,6 +37,21 @@ class InstallTests(unittest.TestCase):
              patch("amazon_android.swarmote_desktop._descendants", side_effect=descendants):
             self.assertTrue(collapse_apps_panel("q1", "ACN1"))
             self.assertFalse(collapse_apps_panel("q1", "ACN1"))
+        self.assertEqual(events, ["collapse"])
+
+    def test_collapse_terminal_once_after_adb_shell_connects(self):
+        window = object()
+        events = []
+        tab = FakeControl("ADB Shell", "TabItem")
+        terminal = FakeControl("Terminal", "Text")
+        group = FakeControl("", "Group", invoke=lambda: events.append("collapse"))
+        terminal.parent = lambda: group
+        def descendants(_window):
+            return [terminal, tab] if not events else [terminal]
+        with patch("amazon_android.swarmote_desktop._phone_window", return_value=window), \
+             patch("amazon_android.swarmote_desktop._descendants", side_effect=descendants):
+            self.assertTrue(collapse_terminal_panel("q1", "ACN1"))
+            self.assertFalse(collapse_terminal_panel("q1", "ACN1"))
         self.assertEqual(events, ["collapse"])
 
     def test_apps_waits_for_phone_ui_without_using_screen_coordinates(self):

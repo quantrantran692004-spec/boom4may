@@ -934,6 +934,48 @@ def collapse_apps_panel(name: str, device_id: str, *, stop=None) -> bool:
     raise ToolError(f"{name}: đã bấm Apps nhưng panel App Store vẫn hiện")
 
 
+def collapse_terminal_panel(name: str, device_id: str, *, stop=None) -> bool:
+    """Hide an open ADB Shell panel using its Terminal side-rail control."""
+    _check_stop(stop)
+    window = _phone_window(name, device_id, seconds=10, stop=stop)
+    controls = _descendants(window)
+    if not any(item.element_info.name == "ADB Shell" and
+               item.element_info.control_type == "TabItem" and item.is_visible()
+               for item in controls):
+        return False
+    groups = []
+    seen = set()
+    for label in controls:
+        if (label.element_info.name != "Terminal" or
+                label.element_info.control_type != "Text" or
+                not label.is_visible()):
+            continue
+        group = label.parent()
+        if group.element_info.control_type != "Group":
+            continue
+        runtime_id = getattr(group.element_info, "runtime_id", None)
+        key = tuple(runtime_id) if runtime_id else id(group)
+        if key not in seen:
+            groups.append(group)
+            seen.add(key)
+    if len(groups) != 1:
+        raise ToolError(f"{name}: không xác định được duy nhất nút Terminal để thu panel")
+    _check_stop(stop)
+    try:
+        groups[0].invoke()
+    except Exception as exc:
+        raise ToolError(f"{name}: chưa thu được panel Terminal") from exc
+    until = time.monotonic() + 3
+    while time.monotonic() < until:
+        _check_stop(stop)
+        if not any(item.element_info.name == "ADB Shell" and
+                   item.element_info.control_type == "TabItem" and item.is_visible()
+                   for item in _descendants(window)):
+            return True
+        _pause(0.2, stop)
+    raise ToolError(f"{name}: đã bấm Terminal nhưng panel ADB Shell vẫn hiện")
+
+
 def install_amazon(name: str, timeout: int = 180,
                    device_id: str | None = None, stop=None, progress=None) -> dict:
     """Open Apps immediately, search z, install Amazon, then verify over ADB."""
