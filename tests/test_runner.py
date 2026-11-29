@@ -75,9 +75,9 @@ class RunnerTests(unittest.TestCase):
 
         def create(name, proxy, **kwargs):
             if hide_profile_creation:
-                self.assertEqual(kwargs, {"hide_window": True})
+                self.assertEqual(kwargs, {"hide_window": True, "stop": self.stop})
             else:
-                self.assertEqual(kwargs, {})
+                self.assertEqual(kwargs, {"stop": self.stop})
             self.create(name, proxy)
             return create_result(name) if create_result else None
 
@@ -605,6 +605,22 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.registry.get("batch", 1)["state"], "UNCERTAIN")
         self.assertNotIn("start:q2", self.calls)
         self.assertTrue(any(e[0] == 1 and e[2] == "uncertain" for e in events))
+
+    def test_proxy_test_timeout_on_first_row_does_not_block_other_profiles(self):
+        normal_create = self.create
+
+        def create(name, proxy):
+            if name == "q1":
+                self.calls.append("create:q1")
+                raise ProfileCreateNotSubmitted("Swarmote chưa xác nhận Test Passed; chưa tạo Profile")
+            return normal_create(name, proxy)
+
+        with patch.object(self, "create", side_effect=create):
+            result, _events = self.execute(start_group_size=2)
+        self.assertEqual(result["error"], 1)
+        self.assertEqual(result["menu_open"], 2)
+        self.assertIn("create:q2", self.calls)
+        self.assertIn("create:q3", self.calls)
 
     def test_continue_after_install_skips_second_install(self):
         normal_install = self.install

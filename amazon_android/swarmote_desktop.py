@@ -359,13 +359,14 @@ def inspect() -> dict:
     }
 
 
-def create_profile(name: str, proxy: ProxyConfig, *, hide_window: bool = False) -> dict:
+def create_profile(name: str, proxy: ProxyConfig, *, hide_window: bool = False,
+                   stop=None) -> dict:
     """Create one Swarmote Profile using its Custom proxy form.
 
     This never starts the phone. It stops if semantic UIA controls disappear.
     """
     if not hide_window:
-        return _create_profile_form(name, proxy)
+        return _create_profile_form(name, proxy, stop=stop)
     import win32con
     import win32gui
 
@@ -379,7 +380,7 @@ def create_profile(name: str, proxy: ProxyConfig, *, hide_window: bool = False) 
             win32gui.ShowWindow(window.handle, win32con.SW_HIDE)
         if win32gui.IsWindowVisible(window.handle):
             raise ProfileCreateNotSubmitted("Không ẩn được cửa sổ quản lý Swarmote")
-        return _create_profile_form(name, proxy, window)
+        return _create_profile_form(name, proxy, window, stop=stop)
     finally:
         if win32gui.IsWindow(window.handle):
             win32gui.ShowWindow(window.handle, win32con.SW_SHOWNA)
@@ -419,7 +420,7 @@ def _proxy_test_country(controls) -> str | None:
     return values[0] if len(distinct) == 1 else None
 
 
-def _create_profile_form(name: str, proxy: ProxyConfig, window=None) -> dict:
+def _create_profile_form(name: str, proxy: ProxyConfig, window=None, *, stop=None) -> dict:
     # The optional hidden mode can keep the form hidden between Chromium button
     # invocations. Each button still needs a brief visible foreground activation.
     hidden_requested = False
@@ -471,13 +472,15 @@ def _create_profile_form(name: str, proxy: ProxyConfig, window=None) -> dict:
         if proxy.password:
             _set_value(window, "Password", "Edit", proxy.password)
         # Swarmote must validate the outgoing proxy before a cloud phone is made.
+        _check_stop(stop)
         _activate_manager(window)
         _invoke(window, "Test Proxy")
         restore_hidden()
-        until_tested = time.monotonic() + 35
+        until_tested = time.monotonic() + 90
         country_deadline = None
         postal_prefix = None
         while time.monotonic() < until_tested:
+            _check_stop(stop)
             controls = _descendants(window)
             labels = {x.element_info.name for x in controls}
             if "Test Passed" in labels:
@@ -486,7 +489,7 @@ def _create_profile_form(name: str, proxy: ProxyConfig, window=None) -> dict:
                 country = _proxy_test_country(controls)
                 if country is None:
                     if time.monotonic() < country_deadline:
-                        time.sleep(0.3)
+                        _pause(0.3, stop)
                         continue
                     raise ProfileCountryUnknown(
                         "Swarmote Test Passed nhưng không đọc được Country; chưa tạo Profile")
@@ -502,17 +505,19 @@ def _create_profile_form(name: str, proxy: ProxyConfig, window=None) -> dict:
                 break
             if "Test Failed" in labels:
                 raise ProxyTestFailed("Swarmote báo proxy không đạt bài kiểm tra; chưa tạo Profile")
-            time.sleep(0.3)
+            _pause(0.3, stop)
         else:
             if country_deadline is not None:
                 raise ProfileCountryUnknown(
                     "Swarmote Test Passed nhưng không đọc được Country; chưa tạo Profile")
             raise ToolError("Swarmote chưa xác nhận Test Passed; chưa tạo Profile")
+        _check_stop(stop)
+        _activate_manager(window)
+        _check_stop(stop)
     except (ProxyTestFailed, ProfileCountryUnknown):
         raise
     except ToolError as exc:
         raise ProfileCreateNotSubmitted(str(exc)) from exc
-    _activate_manager(window)
     _invoke(window, "Create")
     restore_hidden()
     try:

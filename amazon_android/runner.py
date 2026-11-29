@@ -517,9 +517,10 @@ def run_batch(jobs: list[RunJob], registry: ProfileRegistry,
                                     raise ProfileCreateNotSubmitted(
                                         "Đã dừng trước khi Test proxy")
                                 if hide_profile_creation:
-                                    created = create_profile(name, proxy, hide_window=True)
+                                    created = create_profile(name, proxy, hide_window=True,
+                                                             stop=stop)
                                 else:
-                                    created = create_profile(name, proxy)
+                                    created = create_profile(name, proxy, stop=stop)
                                 found = profile_status(name)
                             prefix = (created.get('address_search_prefix')
                                       if isinstance(created, dict) else None)

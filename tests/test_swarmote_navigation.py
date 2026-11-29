@@ -1,5 +1,6 @@
 import unittest
 import sys
+import threading
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -220,6 +221,82 @@ class ProfilesNavigationTests(unittest.TestCase):
         self.assertTrue(result["created"])
         self.assertEqual(calls, ["New Profile", "Test Proxy", "Create"])
         self.assertGreaterEqual(state["reads"], 2)
+
+    def test_slow_proxy_test_can_pass_after_old_35_second_limit(self):
+        window = object()
+        state = {"form": False, "tested": False, "now": 0}
+        calls = []
+        ticks = iter((0, 0, 10, 20, 30, 40, 40))
+
+        def clock():
+            state["now"] = next(ticks, 40)
+            return state["now"]
+
+        def descendants(_window):
+            if not state["form"]:
+                return [control("New Profile", "Button")]
+            result = [control("Create", "Button"), control("Single Create", "RadioButton"),
+                      control("Profile Name", "Edit"), control("ip/Host", "Edit")]
+            if state["tested"] and state["now"] >= 40:
+                result.extend([control("Test Passed", "Text"),
+                               control("Country", "Text"),
+                               control("United States (US)", "Text")])
+            return result
+
+        def invoke(_window, label):
+            calls.append(label)
+            if label == "New Profile":
+                state["form"] = True
+            elif label == "Test Proxy":
+                state["tested"] = True
+
+        with patch("amazon_android.swarmote_desktop._main_window", return_value=window), \
+             patch("amazon_android.swarmote_desktop._descendants", side_effect=descendants), \
+             patch("amazon_android.swarmote_desktop._open_profiles"), \
+             patch("amazon_android.swarmote_desktop._activate_manager"), \
+             patch("amazon_android.swarmote_desktop._invoke", side_effect=invoke), \
+             patch("amazon_android.swarmote_desktop._wait_for"), \
+             patch("amazon_android.swarmote_desktop._select_radio"), \
+             patch("amazon_android.swarmote_desktop._set_value"), \
+             patch("amazon_android.swarmote_desktop.time.monotonic", side_effect=clock), \
+             patch("amazon_android.swarmote_desktop.time.sleep"):
+            result = _create_profile_form("q4", ProxyConfig("socks5", "proxy.example", 1001))
+        self.assertTrue(result["created"])
+        self.assertEqual(calls, ["New Profile", "Test Proxy", "Create"])
+
+    def test_stop_during_proxy_test_never_submits_create(self):
+        stop = threading.Event()
+        state = {"form": False, "tested": False}
+        calls = []
+
+        def descendants(_window):
+            if not state["form"]:
+                return [control("New Profile", "Button")]
+            if state["tested"]:
+                stop.set()
+            return [control("Create", "Button"), control("Single Create", "RadioButton"),
+                    control("Profile Name", "Edit"),
+                    control("ip/Host", "Edit")]
+
+        def invoke(_window, label):
+            calls.append(label)
+            if label == "New Profile":
+                state["form"] = True
+            elif label == "Test Proxy":
+                state["tested"] = True
+
+        with patch("amazon_android.swarmote_desktop._main_window", return_value=object()), \
+             patch("amazon_android.swarmote_desktop._descendants", side_effect=descendants), \
+             patch("amazon_android.swarmote_desktop._open_profiles"), \
+             patch("amazon_android.swarmote_desktop._activate_manager"), \
+             patch("amazon_android.swarmote_desktop._invoke", side_effect=invoke), \
+             patch("amazon_android.swarmote_desktop._wait_for"), \
+             patch("amazon_android.swarmote_desktop._select_radio"), \
+             patch("amazon_android.swarmote_desktop._set_value"):
+            with self.assertRaisesRegex(ProfileCreateNotSubmitted, "Đã dừng"):
+                _create_profile_form("q4", ProxyConfig("socks5", "proxy.example", 1001),
+                                     stop=stop)
+        self.assertEqual(calls, ["New Profile", "Test Proxy"])
 
     def test_new_profile_noop_stops_before_typing_in_search(self):
         window = object()

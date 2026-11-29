@@ -28,7 +28,7 @@ class CreationWindowVisibilityTests(unittest.TestCase):
              patch("win32gui.IsWindow", return_value=True):
             result = create_profile("q1", self.proxy, hide_window=True)
         self.assertTrue(result["created"])
-        create.assert_called_once_with("q1", self.proxy, self.window)
+        create.assert_called_once_with("q1", self.proxy, self.window, stop=None)
         self.assertEqual(self.transitions, [win32con.SW_HIDE, win32con.SW_SHOWNA])
         self.assertTrue(self.visible)
 
