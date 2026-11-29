@@ -8,7 +8,8 @@ from unittest.mock import patch
 from amazon_android.core import ToolError
 from amazon_android.profile_registry import ProfileRegistry
 from amazon_android.proxy_reserve import ProxyReserve
-from amazon_android.runner import AccountData, RunJob, run_batch, retry_preparation
+from amazon_android.runner import (AccountData, RunJob, _wait_for_web_profile,
+                                   run_batch, retry_preparation)
 from amazon_android.settings import REG_BY_WEB
 from amazon_android.swarmote_desktop import (ProfileCreateNotSubmitted,
     ProfileCountryUnknown,
@@ -120,6 +121,36 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.calls, ["create:q1", "start:q1"])
         self.assertEqual(self.registry.get("batch", 0)["stage"], "WEB_READY")
         self.assertEqual(events[-1][2], "web_ready")
+
+    def test_web_start_waits_when_device_id_is_temporarily_missing(self):
+        self.registry.reserve("batch", 0, self.status, flow_mode=REG_BY_WEB)
+        self.registry.mark("batch", 0, "READY", device_id="ACNq1",
+                           stage="STARTED")
+        events = []
+        states = [
+            {"profile_name": "q1", "state": "Running", "device_id": None},
+            {"profile_name": "q1", "state": "Running", "device_id": "ACNq1"},
+        ]
+        with patch("amazon_android.runner.profile_status", side_effect=states):
+            result = _wait_for_web_profile(
+                self.jobs[0], "q1", "ACNq1", self.registry,
+                lambda *event: events.append(event), self.stop)
+        self.assertEqual(result, "web_ready")
+        self.assertEqual(self.registry.get("batch", 0)["stage"], "WEB_READY")
+        self.assertEqual(events[-1][2], "web_ready")
+
+    def test_web_start_still_rejects_different_nonempty_device_id(self):
+        self.registry.reserve("batch", 0, self.status, flow_mode=REG_BY_WEB)
+        self.registry.mark("batch", 0, "READY", device_id="ACNq1",
+                           stage="STARTED")
+        events = []
+        with patch("amazon_android.runner.profile_status", return_value={
+                "profile_name": "q1", "state": "Running", "device_id": "ACN_other"}):
+            result = _wait_for_web_profile(
+                self.jobs[0], "q1", "ACNq1", self.registry,
+                lambda *event: events.append(event), self.stop)
+        self.assertEqual(result, "error")
+        self.assertEqual(events[-1][2], "error")
 
     def test_reg_by_web_resumes_running_profile_without_app_actions(self):
         item = self.registry.reserve("batch", 0, self.status, flow_mode=REG_BY_WEB)

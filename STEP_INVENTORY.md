@@ -87,6 +87,8 @@ Khi gặp `ProxyTestFailed` (Test Failed hoặc Country xác nhận khác US), r
 
 **Sửa 26/11/2026:** Settings đặt N chỉ cho Máy 1–N tự Start khi Chạy mẻ; Profile của máy sau vẫn được tạo nhưng chờ người dùng bấm Tiếp tục. Máy trước Offline không tự mở máy kế tiếp. Nút Tiếp tục Start riêng đúng máy đã chọn, không tính vào N lượt tự Start; bộ điều phối không Start lại máy đó. Mỗi máy giữ Device ID riêng. Nếu nút Start chưa sẵn sàng trước khi gửi, đường tự Start của N máy đầu vẫn thử lại có hạn; lỗi sau khi đã gọi Start phải xác minh trạng thái, không gửi lặp. Đây là mã/test mô phỏng, chưa xác nhận phiên Swarmote đang mở đã nạp thay đổi.
 
+**Đọc Device ID sau Start, 29/11/2026:** Ảnh q1 báo “Device ID đã đổi; dừng trước bước web” sau khi mở. Bộ chờ `WEB_READY` trước đây coi cả lần đọc thiếu Device ID (`None`) là ID đã đổi. Mã mới chỉ báo đổi khi đọc được một ID khác thật; nếu ID tạm vắng thì đọc lại trong giới hạn 90 giây, và chỉ vào bước web khi đúng ID đã lưu cùng trạng thái Running. Nếu hết hạn chưa có đủ hai xác nhận, dừng với lỗi thiếu xác nhận. Test mô phỏng cả ID tạm vắng rồi xuất hiện và ID khác thật; ảnh lỗi không cho biết giá trị Swarmote đã trả nên chưa xác định trường hợp thật thuộc loại nào. Phiên tool đang mở chưa tự nạp sửa đổi.
+
 ## P07 — Mở Apps, tìm z và cài Amazon
 
 Trên đúng cửa sổ máy, mở Apps/App Store, tìm `z`, cài Amazon Shopping và xác nhận package qua ADB. Nếu app đã cài thì tiếp tục, không cài lặp. Kết quả cài đặt giữ serial ADB và Device ID vừa xác nhận để P08 dùng ngay cho đúng máy, tránh mở lại Terminal/Apps. **Đã nối mã; một số máy cũ từng được kiểm tra thật, không suy ra máy mới.**

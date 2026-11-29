@@ -154,9 +154,10 @@ def _wait_for_web_profile(job, name, device_id, registry, emit, stop,
                 return "stopped"
             try:
                 state = profile_status(name)
-                if state.get("device_id") != device_id:
+                observed_id = state.get("device_id")
+                if observed_id is not None and observed_id != device_id:
                     raise ToolError(f"{name}: Device ID đã đổi; dừng trước bước web")
-                if state.get("state") == "Running":
+                if observed_id == device_id and state.get("state") == "Running":
                     registry.mark(job.batch_id, job.index, "DONE", stage="WEB_READY")
                     emit(job.index, f"{name} đã mở · dừng trước tải z", "web_ready", name)
                     return "web_ready"
@@ -167,8 +168,8 @@ def _wait_for_web_profile(job, name, device_id, registry, emit, stop,
                     return "error"
             stop.wait(1)
         registry.mark(job.batch_id, job.index, "ERROR",
-                      error="Đã gửi Start nhưng chưa xác nhận Profile Running")
-        emit(job.index, f"{name}: chưa xác nhận Profile Running; bấm Tiếp tục sau khi kiểm tra",
+                      error="Đã gửi Start nhưng chưa xác nhận đúng Device ID và Profile Running")
+        emit(job.index, f"{name}: chưa xác nhận đúng Device ID và Profile Running; bấm Tiếp tục sau khi kiểm tra",
              "error", name)
         return "error"
 
