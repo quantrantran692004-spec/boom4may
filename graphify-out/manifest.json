@@ -258,9 +258,9 @@
     "semantic_hash": ""
   },
   "PROJECT_HANDOFF.md": {
-    "mtime": 1795954290.31117,
-    "seen": 1795954330.1111524,
-    "ast_hash": "02529a1a9a2beea3a3bbdd58ba21a7c9",
+    "mtime": 1796004030.5600512,
+    "seen": 1796004058.4704385,
+    "ast_hash": "4ba2af5e6494570f10d16beb6da210e9",
     "semantic_hash": ""
   },
   "Q1_FLOW.md": {
@@ -636,15 +636,9 @@
     "semantic_hash": ""
   },
   "packaging/build_bundle.py": {
-    "mtime": 1795692478.01274,
-    "seen": 1795871536.2350519,
-    "ast_hash": "512eeed5ed4c645f63a2246d6acd3196",
-    "semantic_hash": ""
-  },
-  "packaging/install_bundle.py": {
-    "mtime": 1795692478.0137396,
-    "seen": 1795871536.2350519,
-    "ast_hash": "604198908605532556e292b339911e03",
+    "mtime": 1796004030.557057,
+    "seen": 1796004058.4704385,
+    "ast_hash": "3d21f6d2789df26bc33bb57bf0b393b0",
     "semantic_hash": ""
   },
   "setup_windows.py": {
@@ -828,9 +822,9 @@
     "semantic_hash": ""
   },
   "packaging/README.md": {
-    "mtime": 1795693386.573301,
-    "seen": 1795871536.2350519,
-    "ast_hash": "2cd4c6d40f21fc231681163fed57a6bd",
+    "mtime": 1796004030.5580542,
+    "seen": 1796004058.4704385,
+    "ast_hash": "3525b577475e8d423a423464beceb667",
     "semantic_hash": ""
   },
   "docs/user_screenshots/codex-clipboard-0493d296-a050-4514-a8a6-70676ea0bcc1.png": {
@@ -2265,6 +2259,12 @@
     "mtime": 1795954340.9769669,
     "seen": 1795954353.2706332,
     "ast_hash": "e258e46d6dd1030735202d39c2e488ba",
+    "semantic_hash": ""
+  },
+  "packaging/check_bundle.py": {
+    "mtime": 1796003931.4159381,
+    "seen": 1796004058.4704385,
+    "ast_hash": "85fb2e6e267a43fd01a5de5e40ac90e6",
     "semantic_hash": ""
   }
 }
