@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 from amazon_android.core import ToolError
-from amazon_android.settings import CHANGE_US_FROM_START, REG_BY_WEB, AppSettings, load_settings, save_settings
+from amazon_android.settings import CHANGE_US_FROM_START, LOGIN_BY_WEB, REG_BY_WEB, AppSettings, load_settings, save_settings
 
 
 class SettingsTests(unittest.TestCase):
@@ -25,6 +25,9 @@ class SettingsTests(unittest.TestCase):
             save_settings(selected, path)
             self.assertEqual(load_settings(path), selected)
             selected = AppSettings(2, False, REG_BY_WEB)
+            save_settings(selected, path)
+            self.assertEqual(load_settings(path), selected)
+            selected = AppSettings(2, False, LOGIN_BY_WEB)
             save_settings(selected, path)
             self.assertEqual(load_settings(path), selected)
             selected = AppSettings(2, False, "create", "none", True)

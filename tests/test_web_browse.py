@@ -96,7 +96,8 @@ class WebBrowseTests(unittest.TestCase):
 
     def test_browse_runs_between_url_and_sign_in(self):
         self.assertEqual([s.name.split()[0] for s in self.steps],
-                         ["b1", "b2", "b2a", "b2b", "b3", "b4", "b5", "b6", "b7", "b8", "b9"])
+                         ["b1", "b2", "b2a", "b2b", "b3", "b4", "b5", "b6", "b7", "b8", "b9", "b9a",
+                          "b10", "b11", "b12", "b13", "b14", "b15", "b16", "b17"])
 
     def test_home_waits_for_rendered_content_then_uses_multiple_slow_drags(self):
         self.ui.page = "google"

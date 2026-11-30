@@ -12,6 +12,8 @@ from .profile_registry import default_path
 
 CHANGE_US_FROM_START = "change_us_from_start"
 REG_BY_WEB = "reg_by_web"
+LOGIN_BY_WEB = "login_by_web"
+WEB_FLOW_MODES = frozenset({REG_BY_WEB, LOGIN_BY_WEB})
 
 
 @dataclass(frozen=True)
@@ -30,7 +32,8 @@ class AppSettings:
         if not isinstance(self.pause_before_b13, bool):
             raise ToolError("Tùy chọn dừng trước b13 không hợp lệ")
         if (not isinstance(self.account_flow_mode, str) or
-                self.account_flow_mode not in {"create", "login", CHANGE_US_FROM_START, REG_BY_WEB}):
+                self.account_flow_mode not in {"create", "login", CHANGE_US_FROM_START,
+                                               *WEB_FLOW_MODES}):
             raise ToolError("Chế độ luồng không hợp lệ")
         if (not isinstance(self.login_followup, str) or
                 self.login_followup not in {"none", "address_and_card", "card_only"}):

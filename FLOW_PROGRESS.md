@@ -22,7 +22,7 @@ dưới mô tả bản trước; các máy khác không đổi b1–b3. Tiến t
 
 ## Phần dùng chung đã được hướng dẫn
 
-**Reg bằng web, bổ sung 29/11/2026:** Sau b2 nhập amazon.com, b2a chờ Amazon và cuộn kéo chậm nhiều lượt; b2b chọn sản phẩm ngẫu nhiên từ màn hiện tại, chờ tải 2–3 giây, cuộn xem thêm 4–5 giây rồi Back. B3 mới tìm Sign in, cuộn lên khi cần. Hai ảnh chỉ minh họa, mỗi máy có bố cục/hàng riêng. Factory có 11 bước, dấu Dừng/Tiếp tục riêng máy; mã/test mô phỏng, chưa chạy thật. Chi tiết tại mục P06 của STEP_INVENTORY.md và PROJECT_HANDOFF.md.
+**Reg bằng web, bổ sung 29/11/2026:** Sau b2 nhập amazon.com, b2a chờ Amazon và cuộn kéo chậm nhiều lượt; b2b chọn sản phẩm ngẫu nhiên từ màn hiện tại, chờ tải 2–3 giây, cuộn xem thêm 4–5 giây rồi Back. B3 mới tìm Sign in, cuộn lên khi cần. Hai ảnh chỉ minh họa, mỗi máy có bố cục/hàng riêng. Factory có 20 bước sau bổ sung b9a và b10–b17, dấu Dừng/Tiếp tục riêng máy; mã/test mô phỏng, chưa chạy thật. Chi tiết tại mục P06 của STEP_INVENTORY.md và PROJECT_HANDOFF.md.
 
 **Nhịp ngẫu nhiên cập nhật 29/11/2026:** Trong factory chung q1–q12, b1/b2 đọc màn sau cú bấm rồi chờ 4 giây mới cuộn, xem thêm 4–6 giây từ cú cuộn; b3 đọc màn rồi xem 8–10 giây, không cuộn. B13/b14 Tạo chờ 10 giây trước và 10 giây sau cuộn, Đăng nhập 3+3 giây; b15 Tạo 25+25, Đăng nhập 6+6 giây. B13–b15 đọc lại trang rồi chờ thêm 4 giây trước cú cuộn; Back chỉ sau khoảng xem tính từ cú cuộn. Dừng/Tiếp tục giữ phần chờ và không gửi lại thao tác. Các mốc 3–5/16/40 giây bên dưới là lịch sử trước cập nhật; mã/test mô phỏng chưa chứng minh nhịp trên Swarmote thật hoặc phiên GUI đang mở.
 
@@ -53,6 +53,12 @@ Từ **b4 Sign In** ở menu ba gạch: nhập số của đúng hàng, chọn `
 **Sau OTP và chuyển b15 → b16 — 19/11:** B12 chờ Trang chủ/menu tải đủ, có báo tiến độ trên hàng máy và tối đa 90 giây/8 lượt phục hồi. B13–b15 chờ menu tối đa 60 giây/5 lượt; hết hạn dừng riêng thay vì lặp không rõ. Khi hết nhịp xem b15, đánh dấu xong rồi báo chuyển ngay b16 hình người, không bấm lại lựa chọn cũ. Mốc chờ giữ qua Dừng/Tiếp tục. 45 bài random prefix PASS; chưa chạy lại máy thật với mã mới.
 
 **B32–b39, cập nhật 21/11; sửa chờ 26/11/2026:** Sau b31 bấm hình người, b32 chờ 2,5 giây rồi cuộn; nhánh chỉ thêm thẻ không qua b31 thì giữ đường b32 cũ. B33 thấy Reload Balance thì bấm, thiếu chữ mới cuộn tiếp. B34 vuốt ngắn ngay sau cú bấm; b36 thấy Buy Now thì bấm trong cùng lượt OCR, chưa thấy mới vuốt thêm. B37 thấy Add a credit or debit card thì bấm. B38 nhập đúng ba ô thẻ cùng hàng rồi tìm Add and continue ở vùng nút và bấm ngay. B39 thấy Use this address thì bấm ngay, không thêm điều kiện chọn địa chỉ hay xác nhận màn. Đây là mã/test mô phỏng, chưa xác nhận phiên tool thật.
+
+**Reg bằng web b9a, bổ sung 29/11/2026:** Người dùng xác nhận sau b9 là trang chủ web amazon.com với bố cục khác nhau; b9a cuộn tìm sản phẩm của đúng máy, mở và cuộn xem, kết thúc trên trang chi tiết. 12 máy trong một mẻ giữ ASIN khác nhau; nếu trùng thì máy đến sau Back rồi tìm tiếp. Chỉ thao tác khi ảnh màn hiện tại xác nhận storefront Amazon; màn lạ hoặc thiếu ASIN dừng máy đó. Trạng thái Dừng/Tiếp tục riêng máy. Đây là mã/test mô phỏng, chưa chạy Swarmote thật hoặc nạp lại phiên đang mở.
+
+**Reg bằng web b10–b17, bổ sung 29/11/2026:** Sau b9a, b10 tìm thanh giao hàng (Back một lần khỏi sản phẩm nếu cần), b11 Manage address book, b12 Add a new address, b13 Enter an address manually, b14 Street address, b15 nhập prefix đúng máy/chọn gợi ý, b16 tích ô địa chỉ mặc định, b17 Add address. Tám ảnh được OCR cục bộ; các bước bấm theo chữ/ô hiện tại, không kiểm mẫu trang app. Ảnh có dữ liệu cá nhân giữ ngoài repository. Dấu Dừng/Tiếp tục riêng máy; chưa chạy Swarmote thật hoặc xác nhận lưu địa chỉ sau b17. Chưa push theo yêu cầu người dùng.
+
+**Đăng nhập bằng web, bổ sung 29/11/2026:** Settings có mode riêng `login_by_web`, dùng P01–P06 và các bước Browser b1–b4 giống Reg bằng web. B5 bấm Continue sau SĐT rồi chờ thẳng OTP; không bấm Proceed, không nhập tên/b7. B8 nhập OTP đúng hàng máy, b9 tìm một nút xác minh dưới ô OTP đã đủ sáu số, rồi dùng chung b9a và b10–b17. Tới b4 chỉ cần SĐT và URL OTP; Tiếp tục đọc màn thật và không gửi lặp xác minh. Mã và test mô phỏng, chưa chạy máy thật; không commit/push theo yêu cầu người dùng.
 
 ## Phần riêng từng máy
 

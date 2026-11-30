@@ -238,6 +238,16 @@ class WebRegFlowTests(unittest.TestCase):
         self.assertEqual(tap.call_args.args[1]["text"], "Create your Amazon account")
         self.assertTrue(self.state.web_create_sent)
 
+    def test_b9_uncertain_tap_does_not_send_create_again_on_continue(self):
+        with patch("amazon_android.web_reg_flow._wait_page", return_value=otp_page("123456")), \
+             patch("amazon_android.web_reg_flow._tap", side_effect=ToolError("ADB timeout")) as tap:
+            with self.assertRaises(WebStepBlocked):
+                self.steps[10].action(self.job, AttemptDeadline(90), self.stop)
+        self.assertTrue(self.state.web_create_sent)
+        with patch("amazon_android.web_reg_flow._visual", return_value=amazon_home()):
+            self.assertEqual(resume_web_index(self.phone, self.stop, self.state), 11)
+        self.assertEqual(tap.call_count, 1)
+
     def test_missing_account_pauses_instead_of_entering_another_row(self):
         empty = RunJob(0, "batch", None)
         with self.assertRaises(WebStepBlocked):

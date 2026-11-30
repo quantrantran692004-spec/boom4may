@@ -15,7 +15,7 @@ from .cloud import CloudPhone, open_amazon
 from .core import ToolError
 from .home_menu import open_home_menu
 from .profile_registry import ProfileRegistry
-from .settings import REG_BY_WEB
+from .settings import WEB_FLOW_MODES
 from .swarmote_desktop import (
     ProfileCreateNotSubmitted, ProfileManagerWindowError, ProfileNotFound,
     ProxyTestFailed, ProfileStartNotSubmitted,
@@ -104,7 +104,7 @@ def retry_preparation(job, registry, emit, stop, menu_ready=None, stop_after_ste
                 if (started.get("device_id") != item["device_id"] or
                         started.get("state") not in {"Starting", "Running"}):
                     raise ToolError("Start thủ công chưa xác nhận đúng Device ID")
-        if flow_mode == REG_BY_WEB:
+        if flow_mode in WEB_FLOW_MODES:
             return _wait_for_web_profile(job, item["name"], item["device_id"],
                                          registry, emit, stop, stop_after_step)
         if item["stage"] == "MENU_OPEN":
@@ -474,7 +474,7 @@ def run_batch(jobs: list[RunJob], registry: ProfileRegistry,
                 if item and item["stage"] != "APP_INSTALLED":
                     registry.mark(job.batch_id, job.index, "READY", stage="STARTED")
                 emit(job.index, f"Đã gửi Start · {name} đang mở", "started", name)
-                web = item and item.get("flow_mode", flow_mode) == REG_BY_WEB
+                web = item and item.get("flow_mode", flow_mode) in WEB_FLOW_MODES
                 future = (pool.submit(_wait_for_web_profile, job, name, device_id,
                                       registry, emit, stop,
                                       stop_after_step.get(job.index) if stop_after_step else None)
@@ -596,7 +596,7 @@ def run_batch(jobs: list[RunJob], registry: ProfileRegistry,
                 if requested(job):
                     stop_job(job, name, "sau khi xác nhận Profile")
                     continue
-                web = item.get("flow_mode", flow_mode) == REG_BY_WEB
+                web = item.get("flow_mode", flow_mode) in WEB_FLOW_MODES
                 if item["stage"] == "WEB_READY":
                     emit(job.index, f"{name} đã mở · dừng trước tải z", "web_ready", name)
                     summary["web_ready"] += 1

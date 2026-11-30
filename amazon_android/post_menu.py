@@ -16,6 +16,7 @@ from typing import Callable
 from .cloud import CloudPhone, cloud_adb
 from .core import ToolError
 from .runner import RunJob
+from .settings import WEB_FLOW_MODES
 
 
 class RecoverableStepError(ToolError):
@@ -166,6 +167,23 @@ class RegistrationState:
     web_browse_back_sent: bool = False
     web_browse_return_scrolls: int = 0
     web_browse_done: bool = False
+    web_post_scrolls: int = 0
+    web_post_retry_scrolls: int = 0
+    web_post_tap_sent: bool = False
+    web_post_source_body: tuple[str, ...] = field(default_factory=tuple, repr=False)
+    web_post_load_until: float | None = None
+    web_post_product_key: str = ""
+    web_post_duplicate: bool = False
+    web_post_back_sent: bool = False
+    web_post_product_scrolls: int = 0
+    web_post_view_until: float | None = None
+    web_post_done: bool = False
+    web_address_completed: set[int] = field(default_factory=set, repr=False)
+    web_address_tap_sent: set[int] = field(default_factory=set, repr=False)
+    web_address_back_sent: bool = False
+    web_address_return_scrolls: int = 0
+    web_address_prefix_sent: bool = False
+    web_address_suggestion_sent: bool = False
 
 
 @dataclass
@@ -264,7 +282,7 @@ class PostMenuSession:
                     if target < 0 or target >= len(steps) or len(replacement) != len(steps):
                         raise ValueError("Invalid resume step")
                     if (target > self.next_step and
-                            self.registration.flow_mode != "reg_by_web" and any(not (
+                            self.registration.flow_mode not in WEB_FLOW_MODES and any(not (
                             re.match(r"b(?:[4-9]|10|11)[a-z]?(?:\s|$)", step.name) or
                             (self.registration.flow_mode == 'create' or
                              self.registration.flow_mode == 'login' and

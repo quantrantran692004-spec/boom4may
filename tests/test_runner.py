@@ -10,7 +10,7 @@ from amazon_android.profile_registry import ProfileRegistry
 from amazon_android.proxy_reserve import ProxyReserve
 from amazon_android.runner import (AccountData, RunJob, _wait_for_web_profile,
                                    run_batch, retry_preparation)
-from amazon_android.settings import REG_BY_WEB
+from amazon_android.settings import LOGIN_BY_WEB, REG_BY_WEB
 from amazon_android.swarmote_desktop import (ProfileCreateNotSubmitted,
     ProfileCountryUnknown,
     ProfileManagerWindowError, ProfileNotFound, ProfileStartNotSubmitted,
@@ -121,6 +121,14 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result["menu_open"], 0)
         self.assertEqual(self.calls, ["create:q1", "start:q1"])
         self.assertEqual(self.registry.get("batch", 0)["stage"], "WEB_READY")
+        self.assertEqual(events[-1][2], "web_ready")
+
+    def test_login_by_web_stops_at_web_ready_without_app_install(self):
+        result, events = self.execute(self.jobs[:1], flow_mode=LOGIN_BY_WEB,
+                                      trace_preparation=True)
+        self.assertEqual(result["web_ready"], 1)
+        self.assertEqual(self.registry.get("batch", 0)["stage"], "WEB_READY")
+        self.assertEqual(self.calls, ["create:q1", "start:q1"])
         self.assertEqual(events[-1][2], "web_ready")
 
     def test_web_start_waits_when_device_id_is_temporarily_missing(self):

@@ -28,7 +28,8 @@ from .profile_registry import ProfileRegistry
 from .proxy_reserve import ProxyReserve, proxy_key
 from .registration import PHONE
 from .runner import AccountData, RunJob, run_batch, retry_preparation
-from .settings import CHANGE_US_FROM_START, REG_BY_WEB, AppSettings, load_settings, save_settings
+from .settings import (CHANGE_US_FROM_START, LOGIN_BY_WEB, REG_BY_WEB,
+                       WEB_FLOW_MODES, AppSettings, load_settings, save_settings)
 from .change_us_flow import build_change_us_steps
 from .web_reg_flow import build_web_reg_steps, resume_web_index
 from .swarmote_desktop import (
@@ -1254,8 +1255,8 @@ class Window:
                           f"Mẻ đã khóa · {active} máy · bấm Mẻ mới để nhập mẻ tiếp theo")
         elif issue:
             validation = issue
-        elif self.settings.account_flow_mode == REG_BY_WEB:
-            validation = f"✓ {active} máy đã phân bổ đúng · Reg bằng web chỉ cần proxy"
+        elif self.settings.account_flow_mode in WEB_FLOW_MODES:
+            validation = f"✓ {active} máy đã phân bổ đúng · luồng web chỉ cần proxy"
         else:
             validation = f"✓ {active} máy đã phân bổ đúng · thông tin Amazon chưa nhập vào app"
         self.validation_label.configure(
@@ -1322,9 +1323,9 @@ class Window:
         active = int(self.count.get())
         if self.draft.proxy_count and self.draft.proxy_count < active:
             return f"Cần ít nhất {active} proxy; hiện có {self.draft.proxy_count}"
-        if mode not in {CHANGE_US_FROM_START, REG_BY_WEB} and self.draft.account_count == 0:
+        if mode not in {CHANGE_US_FROM_START, *WEB_FLOW_MODES} and self.draft.account_count == 0:
             return "Chưa có hàng Amazon nào; dán đủ thông tin cho mọi máy trước khi Chạy mẻ"
-        if mode not in {CHANGE_US_FROM_START, REG_BY_WEB} and self.draft.account_count != active:
+        if mode not in {CHANGE_US_FROM_START, *WEB_FLOW_MODES} and self.draft.account_count != active:
             return f"Thông tin Amazon có {self.draft.account_count} hàng, cần {active}"
         for index in range(active):
             row = self.values[index]
@@ -1337,7 +1338,7 @@ class Window:
                             row["proxy_password"].get())
             except (ToolError, ValueError) as exc:
                 return f"Máy {index + 1}: {exc}"
-        if mode in {CHANGE_US_FROM_START, REG_BY_WEB}:
+        if mode in {CHANGE_US_FROM_START, *WEB_FLOW_MODES}:
             return ""
         required_account_keys = ("phone", "amazon_password", "full_name", "otp_url")
         account_rows = [any(self.values[i][key].get() for key in
@@ -1646,6 +1647,7 @@ class Window:
         change_us_mode = tk.BooleanVar(
             value=self.settings.account_flow_mode == CHANGE_US_FROM_START)
         web_mode = tk.BooleanVar(value=self.settings.account_flow_mode == REG_BY_WEB)
+        web_login_mode = tk.BooleanVar(value=self.settings.account_flow_mode == LOGIN_BY_WEB)
         address_card = tk.BooleanVar(value=self.settings.login_followup == "address_and_card")
         card_only = tk.BooleanVar(value=self.settings.login_followup == "card_only")
 
@@ -1653,6 +1655,7 @@ class Window:
             if login_mode.get():
                 change_us_mode.set(False)
                 web_mode.set(False)
+                web_login_mode.set(False)
             else:
                 address_card.set(False)
                 card_only.set(False)
@@ -1672,6 +1675,7 @@ class Window:
                 login_mode.set(True)
                 change_us_mode.set(False)
                 web_mode.set(False)
+                web_login_mode.set(False)
 
         ctk.CTkSwitch(
             card, text="Đăng nhập · thêm địa chỉ rồi thẻ",
@@ -1694,6 +1698,7 @@ class Window:
             if change_us_mode.get():
                 login_mode.set(False)
                 web_mode.set(False)
+                web_login_mode.set(False)
                 address_card.set(False)
                 card_only.set(False)
 
@@ -1709,6 +1714,7 @@ class Window:
             if web_mode.get():
                 login_mode.set(False)
                 change_us_mode.set(False)
+                web_login_mode.set(False)
                 address_card.set(False)
                 card_only.set(False)
 
@@ -1722,7 +1728,25 @@ class Window:
         ).pack(anchor="w", padx=22, pady=(14, 3))
         self._label(card, "Chạy mẻ chỉ cần proxy; tới b4 cần SĐT, tên và URL OTP.",
                     12, color=MUTED).pack(anchor="w", padx=22)
-        self._label(card, "Tắt Đăng nhập, Đổi US và Reg bằng web: Tạo tài khoản.",
+        def select_web_login() -> None:
+            if web_login_mode.get():
+                login_mode.set(False)
+                change_us_mode.set(False)
+                web_mode.set(False)
+                address_card.set(False)
+                card_only.set(False)
+
+        ctk.CTkSwitch(
+            card, text="Đăng nhập bằng web",
+            variable=web_login_mode, onvalue=True, offvalue=False,
+            command=select_web_login,
+            text_color=BODY, fg_color=BORDER,
+            progress_color=BLUE, button_color=WHITE,
+            font=ctk.CTkFont("Segoe UI", 13, weight="normal"),
+        ).pack(anchor="w", padx=22, pady=(14, 3))
+        self._label(card, "Chạy mẻ chỉ cần proxy; tới b4 cần SĐT và URL OTP.",
+                    12, color=MUTED).pack(anchor="w", padx=22)
+        self._label(card, "Tắt các chế độ trên: Tạo tài khoản.",
                     12, color=MUTED).pack(anchor="w", padx=22)
         pause_before_b13 = tk.BooleanVar(value=self.settings.pause_before_b13)
         ctk.CTkSwitch(
@@ -1744,7 +1768,8 @@ class Window:
             try:
                 followup = ("address_and_card" if address_card.get() else
                             "card_only" if card_only.get() else "none")
-                flow_mode = (REG_BY_WEB if web_mode.get() else
+                flow_mode = (LOGIN_BY_WEB if web_login_mode.get() else
+                             REG_BY_WEB if web_mode.get() else
                              CHANGE_US_FROM_START if change_us_mode.get() else
                              "login" if login_mode.get() else "create")
                 updated = AppSettings(int(group_size.get()), hide_creation.get(),
@@ -1755,7 +1780,8 @@ class Window:
                 return
             self.settings = updated
             dialog.destroy()
-            mode_label = ("Reg bằng web · Browser b1–b9" if updated.account_flow_mode == REG_BY_WEB
+            mode_label = ("Đăng nhập bằng web" if updated.account_flow_mode == LOGIN_BY_WEB
+                          else "Reg bằng web · Browser b1–b9" if updated.account_flow_mode == REG_BY_WEB
                           else "Đổi US từ đầu · b1–b17" if updated.account_flow_mode == CHANGE_US_FROM_START
                           else "Đăng nhập + địa chỉ + thẻ" if updated.login_followup == "address_and_card"
                           else "Đăng nhập + thẻ" if updated.login_followup == "card_only"
@@ -2066,11 +2092,11 @@ class Window:
         password = row["amazon_password"].get()
         if not PHONE.fullmatch(phone):
             raise ToolError(f"{label}: SĐT chưa hợp lệ")
-        if not name or len(name) > 100:
-            raise ToolError(f"{label}: tên Amazon chưa hợp lệ")
         mode = getattr(self, "run_flow_mode",
                        getattr(self, "settings", AppSettings()).account_flow_mode)
-        if (mode != REG_BY_WEB and
+        if mode != LOGIN_BY_WEB and (not name or len(name) > 100):
+            raise ToolError(f"{label}: tên Amazon chưa hợp lệ")
+        if (mode not in WEB_FLOW_MODES and
                 (not password or any(ord(c) < 33 or ord(c) > 126 for c in password))):
             raise ToolError(f"{label}: mật khẩu không được trống, chỉ nhận ASCII không dấu cách")
         url = validate_otp_url(row["otp_url"].get())
@@ -2144,7 +2170,9 @@ class Window:
             retry_preparation(job, context["registry"],
                               lambda *_event: None, context["stop"],
                               stop_after_step=context["phone_stop"],
-                              start_if_offline=True, flow_mode=REG_BY_WEB)
+                              start_if_offline=True,
+                              flow_mode=context["registry"].get(job.batch_id, job.index).get(
+                                  "flow_mode", REG_BY_WEB))
             if context["stop"].is_set() or context["phone_stop"].is_set():
                 raise ToolError("Đã dừng trước khi nối Browser")
             item = context["registry"].get(job.batch_id, job.index)
@@ -2175,7 +2203,7 @@ class Window:
         if existing_session is not None and existing_session.registration.flow_mode != "auto":
             mode = existing_session.registration.flow_mode
         change_us_mode = mode == CHANGE_US_FROM_START
-        web_mode = mode == REG_BY_WEB
+        web_mode = mode in WEB_FLOW_MODES
         if web_mode and not web_connected:
             if self.cancel.is_set():
                 return
@@ -2275,7 +2303,7 @@ class Window:
             "after_step": self.phone_stop_after_step.setdefault(job.index, threading.Event())}
         try:
             def route(current, active_job, deadline, active_stop):
-                if session.registration.flow_mode in {CHANGE_US_FROM_START, REG_BY_WEB}:
+                if session.registration.flow_mode in {CHANGE_US_FROM_START, *WEB_FLOW_MODES}:
                     return None
                 if context["factories"].get(active_job.index) is build_random_steps:
                     return None  # The random prefix also runs on list menus.
@@ -2286,7 +2314,7 @@ class Window:
             def reconcile(current, active_job, deadline, active_stop):
                 nonlocal steps
                 phone = CloudPhone(context["serials"][active_job.index])
-                if session.registration.flow_mode == REG_BY_WEB:
+                if session.registration.flow_mode in WEB_FLOW_MODES:
                     target = resume_web_index(phone, active_stop, session.registration)
                     if target == current and session.bound_serial == phone.serial:
                         return None
@@ -2360,8 +2388,9 @@ class Window:
                         values["phone"].strip(), values["full_name"].strip(),
                         values["amazon_password"], values["otp_url"].strip(),
                         values["card"].strip(),
-                    ) if values["phone"] and (self.settings.account_flow_mode != REG_BY_WEB or
-                         values["full_name"] and values["otp_url"])
+                    ) if values["phone"] and (self.settings.account_flow_mode not in WEB_FLOW_MODES or
+                         values["otp_url"] and (self.settings.account_flow_mode == LOGIN_BY_WEB or
+                                                  values["full_name"]))
                       else None)
                     self.jobs[index] = RunJob(index, self.draft.batch_id, proxy,
                                               account=account)
@@ -2460,7 +2489,7 @@ class Window:
                 take_spare_proxy=take_spare if reserve is not None else None,
                 flow_mode=context["mode"],
             )
-            completed = (f"{summary.get('web_ready', 0)} Profile đã mở" if context["mode"] == REG_BY_WEB
+            completed = (f"{summary.get('web_ready', 0)} Profile đã mở" if context["mode"] in WEB_FLOW_MODES
                          else f"{summary['menu_open']} tới menu")
             message = (f"Mẻ kết thúc: {completed} · "
                        f"{summary['error']} lỗi · {summary['stopped']} dừng"

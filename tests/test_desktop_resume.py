@@ -8,7 +8,7 @@ from amazon_android.desktop import Window, _automatic_resume_slots
 from amazon_android.batch_state import BatchDraft
 from amazon_android.runner import AccountData, RunJob
 from amazon_android.post_menu import PostMenuStep
-from amazon_android.settings import CHANGE_US_FROM_START, REG_BY_WEB, AppSettings
+from amazon_android.settings import CHANGE_US_FROM_START, LOGIN_BY_WEB, REG_BY_WEB, AppSettings
 
 
 class DesktopResumeTests(unittest.TestCase):
@@ -69,7 +69,8 @@ class DesktopResumeTests(unittest.TestCase):
             window._start_post_menu(0, web_connected=True)
         self.assertEqual(window.post_menu_sessions[0].registration.flow_mode, REG_BY_WEB)
         self.assertEqual([s.name.split()[0] for s in window.post_menu_steps[0]],
-                         ["b1", "b2", "b2a", "b2b", "b3", "b4", "b5", "b6", "b7", "b8", "b9"])
+                         ["b1", "b2", "b2a", "b2b", "b3", "b4", "b5", "b6", "b7", "b8", "b9", "b9a",
+                          "b10", "b11", "b12", "b13", "b14", "b15", "b16", "b17"])
         thread.return_value.start.assert_called_once()
 
     def test_create_session_snapshots_b13_pause_setting(self):
@@ -131,6 +132,29 @@ class DesktopResumeTests(unittest.TestCase):
             "host": "proxy.example", "port": "1001", "username": "user",
             "proxy_password": "secret"}.items()}]
         self.assertEqual(window._input_issue(), "")
+
+    def test_login_by_web_requires_only_proxy_rows_before_browser(self):
+        window = Window.__new__(Window)
+        window.settings = AppSettings(account_flow_mode=LOGIN_BY_WEB)
+        window.registry = Mock()
+        window.draft = BatchDraft(proxy_count=1, account_count=0)
+        window.count = Mock(get=Mock(return_value="1"))
+        window.values = [{key: Mock(get=Mock(return_value=value)) for key, value in {
+            "host": "proxy.example", "port": "1001", "username": "user",
+            "proxy_password": "secret"}.items()}]
+        self.assertEqual(window._input_issue(), "")
+
+    def test_login_by_web_ready_connects_browser(self):
+        window = Window.__new__(Window)
+        window.settings = AppSettings(account_flow_mode=LOGIN_BY_WEB)
+        window.registry = Mock(get=Mock(return_value={"flow_mode": LOGIN_BY_WEB,
+                                                        "stage": "WEB_READY"}))
+        window.jobs = {0: RunJob(0, "batch", None)}
+        window.post_menu_sessions = {}
+        window.cancel = threading.Event()
+        with patch.object(window, "_start_web_connect") as connect:
+            window._start_post_menu(0)
+        connect.assert_called_once_with(0)
 
     def test_change_us_flow_builds_separate_b1_to_b17_without_amazon_rows(self):
         window = Window.__new__(Window)
