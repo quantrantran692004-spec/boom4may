@@ -115,6 +115,44 @@ class MoreLoginRegistrationTests(unittest.TestCase):
         self.assertTrue(scroll.call_args.kwargs['reverse'])
         self.assertFalse(scroll.call_args.kwargs['first_reverse_triple'])
 
+    def test_b6_reveals_partly_hidden_us_even_after_reverse_started(self):
+        header = node('Country/region code', '[10,10][270,60]')
+        clipped = node('United States +1', '[20,55][180,75]')
+        uruguay = node('Uruguay +598', '[20,100][180,130]')
+        vietnam = node('Vietnam +84', '[20,400][180,430]')
+        revealed = node('United States +1', '[20,110][180,140]')
+        self.state.country_reverse_started = True
+        self.state.country_reverse_swipes = 1
+        with patch.object(flow, '_country_nodes', return_value=[header, revealed, uruguay]), \
+             patch.object(flow, '_scroll_up') as scroll, \
+             patch.object(self.stop, 'wait', return_value=False):
+            result = flow._find_scrolling(self.phone, 'United States +1', self.deadline,
+                                          self.stop, country_list=True,
+                                          nodes=[header, clipped, uruguay, vietnam],
+                                          country_state=self.state)
+        self.assertIs(result, revealed)
+        scroll.assert_called_once()
+        self.assertTrue(scroll.call_args.kwargs['gentle_reverse'])
+        self.assertEqual(self.state.country_reverse_swipes, 2)
+
+    def test_b6_rechecks_header_clearance_before_tap(self):
+        header = node('Country/region code', '[10,10][270,60]')
+        safe = node('United States +1', '[20,100][180,130]')
+        clipped = node('United States +1', '[20,55][180,85]')
+        uruguay = node('Uruguay +598', '[20,150][180,180]')
+        initial = [header, safe, uruguay]
+        changed = [header, clipped, uruguay]
+        confirmed = [node('Sign in or create account'), node(flow.PHONE_FIELD), node('US +1')]
+        action = next(step.action for step in flow.build_common_steps(
+            self.phone, lambda _: None, registration=self.state) if step.name.startswith('b6 '))
+        with patch.object(flow, '_country_nodes', side_effect=[initial, changed, initial, confirmed]), \
+             patch.object(flow, '_find_scrolling', return_value=safe) as find, \
+             patch.object(flow, '_tap_for_transition') as tap, \
+             patch.object(self.stop, 'wait', return_value=False):
+            action(self.job, self.deadline, self.stop)
+        self.assertEqual(find.call_count, 2)
+        tap.assert_called_once_with(self.phone, safe, self.deadline)
+
     def test_relay_device_state_does_not_hide_rejected_shell(self):
         state = SimpleNamespace(returncode=0, stdout='device\n')
         for shell, expected in [('13\n', True), ('Invalid password', False)]:

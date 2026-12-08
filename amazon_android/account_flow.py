@@ -722,6 +722,17 @@ class _CountryReadStop(ToolError):
     terminal = True
 
 
+def _country_row_near_header(nodes: list[dict[str, str]], row: dict[str, str]) -> bool:
+    """A clipped country label can still have valid OCR or accessibility bounds."""
+    headers = [_bounds(node) for node in nodes if _visible(node)
+               and _has([node], 'Country/region code')]
+    if not headers:
+        return False
+    _, top, _, bottom = _bounds(row)
+    header_bottom = max(box[3] for box in headers)
+    return top < header_bottom + max(4, bottom - top)
+
+
 def _country_nodes(phone, deadline, stop):
     """Read after each b6 gesture without entering an unbounded UI retry."""
     from .isolated_reader import current
@@ -791,9 +802,13 @@ def _find_scrolling(phone: CloudPhone, label: str,
         target = label.casefold()
         matches = [node for node in nodes if _visible(node) and
                    (_text(node).startswith(target) if starts else _text(node) == target)]
+        morelogin_fallback = bool(country_list and country_state is not None and
+                                  country_state.morelogin_country_fallback)
+        clipped_target = bool(morelogin_fallback and any(
+            _country_row_near_header(nodes, node) for node in matches))
         # b6a: after reaching the bottom, pull down gently once before tapping
         # a US row that may still be partly hidden under the picker header.
-        if matches and not (country_list and bottom_visible and not reverse):
+        if matches and not clipped_target and not (country_list and bottom_visible and not reverse):
             if menu_action:
                 try:
                     return _button(nodes, label)
@@ -810,8 +825,6 @@ def _find_scrolling(phone: CloudPhone, label: str,
         # Some Android/WebView builds expose the picker and visible text but
         # omit the formatted country rows. Compare that live text as a
         # fallback so an unchanged bottom does not cause repeated flings.
-        morelogin_fallback = bool(country_list and country_state is not None and
-                                  country_state.morelogin_country_fallback)
         signature = (country_labels or visible if morelogin_fallback else country_labels) if country_list else visible
         stalled = signature == previous
         if stalled and not country_list:
@@ -822,7 +835,7 @@ def _find_scrolling(phone: CloudPhone, label: str,
             if not reverse:
                 # Known bottom rows need no duplicate read before reversing.
                 # Unchanged rows remain a fallback if OCR misses the landmarks.
-                if bottom_visible or (stalled and signature and forward_swipes):
+                if clipped_target or bottom_visible or (stalled and signature and forward_swipes):
                     reverse = True
                     if country_state is not None:
                         country_state.country_reverse_started = True
@@ -1625,7 +1638,9 @@ def build_common_steps(phone: CloudPhone,
                        _text(node) == "united states +1"]
             current = list({node["bounds"]: node for node in current}.values())
             if (screen(nodes) != "COUNTRY" or len(current) != 1 or
-                    not _same_country_position(target, current[0])):
+                    not _same_country_position(target, current[0]) or
+                    (state.morelogin_country_fallback and
+                     _country_row_near_header(nodes, current[0]))):
                 continue  # Momentum can move a row between reading and tapping.
             _tap_for_transition(phone, current[0], deadline)
             if stop.wait(deadline.allowance(0.8)):
@@ -1635,7 +1650,9 @@ def build_common_steps(phone: CloudPhone,
                 visible_us = [node for node in nodes if _visible(node) and
                               _text(node) == "united states +1"]
                 visible_us = list({node["bounds"]: node for node in visible_us}.values())
-                if len(visible_us) == 1 and _same_country_position(current[0], visible_us[0]):
+                if (len(visible_us) == 1 and _same_country_position(current[0], visible_us[0])
+                        and not (state.morelogin_country_fallback and
+                                 _country_row_near_header(nodes, visible_us[0]))):
                     deadline.recovering("Hộp quốc gia còn mở · thử bấm giữa hàng US +1")
                     _tap_for_transition(phone, _country_full_row(phone, visible_us[0], deadline),
                                         deadline)
