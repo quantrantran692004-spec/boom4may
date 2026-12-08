@@ -43,7 +43,7 @@ Segoe UI trên Windows, face Semibold cho tiêu đề/tên máy/trạng thái. T
 
 ### Kích thước và cuộn
 
-Mặc định mở gần kín màn hình, mốc tối đa 1840×960 px trên Full HD; màn thử 1536×864 mở phần nội dung 1504×760 px, chừa khung/title bar/thanh tác vụ. Đây là cỡ nhỏ hơn đã được người dùng chốt cùng bản hiện tại. Bản 1616×972 chỉ là cỡ cửa sổ đối chiếu bố cục, không dùng làm mặc định.
+Mặc định mở gần kín màn hình, mốc tối đa 1840×1000 px trên Full HD; màn thử 1536×864 mở phần nội dung 1504×784 px, chừa khung/title bar/thanh tác vụ. Chiều cao tăng nhẹ theo yêu cầu 29/11/2026; chiều rộng và khả năng cuộn giữ nguyên. Bản 1616×972 chỉ là cỡ cửa sổ đối chiếu bố cục, không dùng làm mặc định.
 
 Giữ nguyên `SmoothScrollableFrame` ở hai cột và Settings: cuộn pixel 16 ms khi có thao tác, đáp ứng khoảng 45 ms, giữ delta nhỏ, đảo hướng từ vị trí đang thấy và ngắt khi kéo/click scrollbar. Không có timer cuộn khi đứng yên; tôn trọng tùy chọn animation Windows. Không thay cuộn Android hoặc quy tắc tìm US.
 

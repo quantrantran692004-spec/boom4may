@@ -55,9 +55,12 @@ class DesktopLayoutTests(unittest.TestCase):
         for scale in (1, 1.25, 1.5):
             width, height, x, y = startup_geometry(1920, 1080, scale)
             self.assertAlmostEqual(width * scale, 1840, delta=1)
-            self.assertAlmostEqual(height * scale, 960, delta=1)
+            self.assertAlmostEqual(height * scale, 1000, delta=1)
             self.assertGreaterEqual(x, 0)
             self.assertGreaterEqual(y, 0)
+            width, height, x, y = startup_geometry(1536, 864, scale)
+            self.assertAlmostEqual(height * scale, 784, delta=1)
+            self.assertLessEqual(height * scale + y + 60, 864)
             width, height, x, y = startup_geometry(1366, 768, scale)
             self.assertLessEqual(width * scale + x, 1366)
             self.assertLessEqual(height * scale + y + 60, 768)

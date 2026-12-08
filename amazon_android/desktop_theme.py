@@ -130,9 +130,9 @@ def ui_font(size=16, weight="normal"):
 def startup_geometry(screen_width, screen_height, scale):
     """Open close to full screen while leaving room for native window chrome."""
     width = max(400, min(1840, screen_width - 32))
-    height = max(300, min(960, screen_height - 104))
+    height = max(300, min(1000, screen_height - 80))
     x = max(0, round((screen_width - width) / 2))
-    y = max(12, round((screen_height - height) / 2 - 40))
+    y = max(8, round((screen_height - height) / 2 - 40))
     return round(width / scale), round(height / scale), x, y
 
 
