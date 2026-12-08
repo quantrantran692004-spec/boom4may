@@ -12,16 +12,37 @@ from tkinter import messagebox, simpledialog
 import customtkinter as ctk
 from .desktop_scroll import SmoothScrollableFrame
 
-from .bulk_input import (MAX_PROFILES, MAX_PROXY_CANDIDATES, parse_bulk_payload,
-                         parse_column, parse_records, validate_card)
+from .bulk_input import (MAX_PROFILES, MAX_PROXY_CANDIDATES, extract_valid_proxies,
+                         parse_bulk_payload, parse_column, parse_records, validate_card)
 from .batch_state import BatchDraft
 from .core import ToolError
 from .otp import extract_otp, otp_token, validate_otp_url
-from .post_menu import PostMenuSession, PostMenuStep
+from .post_menu import PostMenuSession, PostMenuStep, _CombinedStop
 from .account_flow import (
     resume_common_index, route_list_menu, verify_menu_open,
 )
 from .random_prefix import build_random_steps
+from .two_fa import totp_code
+try:
+    from morelogin_cloud.cloud import MoreLoginError, list_cloud_phones
+    from morelogin_cloud.create import CreateState, create_cloud_phone
+    from morelogin_cloud.start import StartCoordinator
+    from morelogin_cloud.prepare import prepare_amazon, connect_adb, close_bridge
+    from morelogin_cloud.window import show_phone_window_async
+except ModuleNotFoundError as exc:
+    if exc.name != 'morelogin_cloud':
+        raise
+    # Editable installs made before MoreLogin was added map only amazon_android.
+    # Resolve the sibling package even when a pinned shortcut starts elsewhere.
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from morelogin_cloud.cloud import MoreLoginError, list_cloud_phones
+    from morelogin_cloud.create import CreateState, create_cloud_phone
+    from morelogin_cloud.start import StartCoordinator
+    from morelogin_cloud.prepare import prepare_amazon, connect_adb, close_bridge
+    from morelogin_cloud.window import show_phone_window_async
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from .windows_identity import set_process_identity, set_tk_icon, set_window_identity
 from .cloud import CloudPhone
 from .profile_registry import ProfileRegistry
@@ -30,7 +51,7 @@ from .registration import PHONE
 from .runner import AccountData, RunJob, run_batch, retry_preparation
 from .settings import (CHANGE_US_FROM_START, LOGIN_BY_WEB, REG_BY_WEB,
                        WEB_FLOW_MODES, AppSettings, load_settings, save_settings)
-from .change_us_flow import build_change_us_steps
+from .change_us_flow import build_change_us_steps, resume_change_us_index
 from .web_reg_flow import build_web_reg_steps, resume_web_index
 from .swarmote_desktop import (
     ProxyConfig, collapse_terminal_panel, open_adb_shell, profile_status,
@@ -55,14 +76,15 @@ from .desktop_theme import (
 BULK = (
     ("proxy", "Proxy", "host:port:user:password", "Dán tiếp vào máy trống; proxy dư làm dự phòng"),
     ("spare", "Proxy dự phòng", "host:port:user:password", "Giữ qua Mẻ mới đến khi đóng ứng dụng"),
-    ("account", "Thông tin Amazon", "SĐT | Mật khẩu | Tên | URL OTP (thẻ tùy chọn)", "Có thể dán nhiều lần; tối đa 12 máy"),
+    ("account", "Thông tin Amazon", "SĐT | Mật khẩu | Tên | Thẻ | URL OTP | 2FA", "Thẻ và 2FA tùy chọn; tối đa 12 máy"),
 )
 
 FIELD_KEYS = (
     "host", "port", "username", "proxy_password",
-    "full_name", "phone", "amazon_password", "profile_name", "card", "otp_url",
+    "full_name", "phone", "amazon_password", "profile_name", "card", "otp_url", "two_fa",
 )
 REPAIR_KEYS = tuple(key for key in FIELD_KEYS if key != "profile_name")
+OTP_RECOVERY_OFFER = "Màn SMS vẫn chờ mã; chọn cách xử lý OTP"
 
 POST_MENU_STEP_FACTORIES = {index: build_random_steps for index in range(12)}
 
@@ -140,6 +162,16 @@ class Window:
         self.proxy_events: queue.Queue[tuple[str, int, ProxyConfig, int]] = queue.Queue()
         self.otp_events: queue.Queue[tuple[str, int, str]] = queue.Queue()
         self.otp_status_events: queue.Queue[tuple[str, int, str]] = queue.Queue()
+        self.morelogin_events = queue.Queue()
+        self.morelogin_generation = 0
+        self.morelogin_phones = []
+        self.morelogin_create_states = {}
+        self.morelogin_start_coordinator = None
+        self.morelogin_busy = {}
+        self.morelogin_resume_after_stop = set()
+        self.morelogin_flow_settings = {}
+        self._retired_morelogin_states = []
+        self.morelogin_token = tk.StringVar(value="")
         self.values = [
             {key: tk.StringVar(value="") for key in FIELD_KEYS}
             for _ in range(MAX_PROFILES)
@@ -204,6 +236,9 @@ class Window:
             self.run_note.configure(text="Đã khôi phục mẻ đang chờ từ Swarmote",
                                     text_color=BLUE)
         self.root.after(150, self._poll)
+        if self.settings.morelogin_enabled:
+            self._show_morelogin_panel()
+            self._refresh_morelogin()
         if self.restored_batch:
             self.root.after(450, self._resume_restored)
 
@@ -250,15 +285,17 @@ class Window:
         self._label(header, "", 20, image=icon("layers-2", WHITE, 24),
                     fg_color=LOGO_BG, corner_radius=8, width=40, height=40).pack(
                         side="left", padx=(18, 0))
-        self._label(header, "Swarmote", 22,
-                    color=INK, weight="bold").pack(side="left", padx=(12, 26))
+        self.platform_label = self._label(header, "Swarmote", 22,
+                                          color=INK, weight="bold")
+        self.platform_label.pack(side="left", padx=(12, 26))
+        self._show_platform_name()
         ctk.CTkFrame(header, width=1, height=26, fg_color=HEADER_BORDER).pack(
             side="left", padx=(0, 26))
         self._label(header, "Số máy", 14,
                     color=INK, weight="bold").pack(side="left")
         self.count_menu = ctk.CTkOptionMenu(
             header, values=[str(i) for i in range(1, MAX_PROFILES + 1)],
-            variable=self.count, command=lambda _: self._refresh_devices(),
+            variable=self.count, command=self._on_count_selected,
             width=70, height=34, corner_radius=8,
             fg_color=SURFACE, button_color=SURFACE,
             button_hover_color=SECONDARY_HOVER, text_color=HEADER_TEXT,
@@ -277,6 +314,13 @@ class Window:
             command=self._open_settings,
         )
         self.settings_button.pack(side="right", padx=18)
+
+        self.morelogin_panel = ctk.CTkFrame(self.root, fg_color=SURFACE, corner_radius=8)
+        self.morelogin_status = self._label(self.morelogin_panel, "MoreLogin · đang kết nối", 13, color=BODY)
+        self.morelogin_status.pack(side="left", padx=12, pady=8, fill="x", expand=True)
+        ctk.CTkButton(self.morelogin_panel, text="Làm mới", width=90, command=self._refresh_morelogin).pack(side="right", padx=10, pady=8)
+        ctk.CTkEntry(self.morelogin_panel, textvariable=self.morelogin_token, show="*", width=135,
+                     placeholder_text="Token API (nếu có)").pack(side="right", padx=(0, 6), pady=8)
 
         shell = ctk.CTkFrame(self.root, fg_color="transparent")
         shell.pack(fill="both", expand=True, padx=12, pady=12)
@@ -403,17 +447,18 @@ class Window:
             ("Mật khẩu Amazon", "amazon_password", 11, 0, True),
             ("Thẻ của số điện thoại này", "card", 12, 0, True),
             ("URL OTP của số điện thoại này", "otp_url", 13, 0, False),
-            ("Host", "host", 14, 0, False),
-            ("Port", "port", 14, 1, False),
-            ("User proxy", "username", 15, 0, False),
-            ("Pass proxy", "proxy_password", 15, 1, True),
-            ("Tên Profile (dự kiến, tự cấp)", "profile_name", 16, 0, False),
+            ("Khóa 2FA (tùy chọn)", "two_fa", 14, 0, False),
+            ("Host", "host", 15, 0, False),
+            ("Port", "port", 15, 1, False),
+            ("User proxy", "username", 16, 0, False),
+            ("Pass proxy", "proxy_password", 16, 1, True),
+            ("Tên Profile (dự kiến, tự cấp)", "profile_name", 17, 0, False),
         ]
         for label, key, row, col, _secret in fields:
             cell = ctk.CTkFrame(detail_card, fg_color="transparent")
             cell.grid(row=row, column=col,
-                       columnspan=2 if key in {"amazon_password", "card", "otp_url", "profile_name"} else 1, sticky="ew",
-                       padx=(20, 20) if key in {"amazon_password", "card", "otp_url", "profile_name"} else
+                       columnspan=2 if key in {"amazon_password", "card", "otp_url", "two_fa", "profile_name"} else 1, sticky="ew",
+                       padx=(20, 20) if key in {"amazon_password", "card", "otp_url", "two_fa", "profile_name"} else
                            (20 if col == 0 else 8, 20 if col == 1 else 8),
                       pady=(0, 10))
             self._label(cell, label, 16, color=INK,
@@ -430,6 +475,17 @@ class Window:
             else:
                 entry.bind("<FocusIn>", lambda _: self._begin_locked_repair(), add="+")
             self.detail_entries[key] = entry
+            if key == "two_fa":
+                self.two_fa_code_label = self._label(cell, "", 14, color=MUTED)
+                self.two_fa_code_label.pack(anchor="w", pady=(5, 0))
+                self.two_fa_copy_button = Button(
+                    cell, text="Sao chép khóa 2FA", icon_name="copy", height=32,
+                    fg_color=SECONDARY, hover_color=SECONDARY_HOVER,
+                    text_color=INK, text_color_disabled=DISABLED_TEXT,
+                    border_color=FIELD_BORDER, border_width=1,
+                    font=ctk.CTkFont("Segoe UI", 13),
+                    command=self._copy_two_fa)
+                self.two_fa_copy_button.pack(anchor="w", pady=(5, 0))
         self.detail_entries["host"].bind("<Control-v>", self._paste_host, add="+")
         for key, kind in (
             ("full_name", "name"),
@@ -469,12 +525,12 @@ class Window:
             font=ctk.CTkFont("Segoe UI", 16, weight="bold"),
             command=self._attach_from_menu,
         )
-        self.attach_profile_button.grid(row=17, column=0, columnspan=2,
+        self.attach_profile_button.grid(row=18, column=0, columnspan=2,
                                    sticky="ew", padx=20, pady=(0, 17))
         self.single_account_heading = section_heading(
             "Dán hàng Amazon · Máy 1", 6, "clipboard-paste")
         self.single_account_line = Entry(
-            detail_card, placeholder_text="SĐT | MK | Tên | Thẻ | URL OTP",
+            detail_card, placeholder_text="SĐT | MK | Tên | Thẻ | URL OTP | 2FA",
             height=36, corner_radius=8, border_color=FIELD_BORDER,
             fg_color=INPUT, text_color=INK, placeholder_text_color=PLACEHOLDER,
             font=ctk.CTkFont("Segoe UI", 17), show="•")
@@ -562,6 +618,26 @@ class Window:
             self.root.clipboard_clear()
             self.root.clipboard_append(code)
 
+    def _copy_two_fa(self) -> None:
+        secret = self.values[self.selected]["two_fa"].get().strip()
+        if secret:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(secret)
+
+    def _sync_two_fa_secrets(self) -> None:
+        """Publish a captured key only to its active batch and machine."""
+        for index, session in getattr(self, "post_menu_sessions", {}).items():
+            state = session.registration
+            job = getattr(self, "jobs", {}).get(index)
+            if (not getattr(state, "two_fa_secret", "") or
+                    getattr(state, "two_fa_secret_published", False) or job is None or
+                    job.account is None or session.batch_id != self.draft.batch_id or
+                    job.batch_id != session.batch_id):
+                continue
+            self.values[index]["two_fa"].set(state.two_fa_secret)
+            self.jobs[index] = replace(job, account=replace(job.account, two_fa=state.two_fa_secret))
+            state.two_fa_secret_published = True
+
     def show_otp(self, batch_id: str, index: int, code: str) -> bool:
         """UI-thread hook; discard a late OTP from a batch already reset."""
         if batch_id != self.draft.batch_id:
@@ -592,6 +668,27 @@ class Window:
             self.otp_detail_row.grid()
         else:
             self.otp_detail_row.grid_remove()
+
+    def _refresh_two_fa_detail(self) -> None:
+        """Display only the current selected row's live code on the UI thread."""
+        if not hasattr(self, "two_fa_code_label"):
+            return
+        field = self.values[self.selected].get("two_fa")
+        if field is None:
+            return
+        secret = field.get().strip()
+        if not secret:
+            text = ""
+        else:
+            try:
+                text = f"Mã 2FA hiện tại: {totp_code(secret)}"
+            except ToolError:
+                text = "Khóa 2FA không hợp lệ"
+        if getattr(self, "_two_fa_display", None) != text:
+            self.two_fa_code_label.configure(text=text)
+            self._two_fa_display = text
+        if hasattr(self, "two_fa_copy_button"):
+            self.two_fa_copy_button.configure(state="normal" if secret else "disabled")
 
     def _refresh_selected_progress(self) -> None:
         message, state = self.status[self.selected]
@@ -821,22 +918,34 @@ class Window:
                          (raw.startswith("|") and raw.endswith("|")) else f"|{raw}|")
             record = parse_records(table_row, account_table=True)[0]
             token = otp_token(record.otp_url)
-            if any(other.index != index and other.account is not None and
-                   otp_token(other.account.otp_url) == token
-                   for other in self.jobs.values()):
-                raise ToolError("URL OTP trùng máy khác")
+            for other_index, other in enumerate(self.values):
+                if other_index == index:
+                    continue
+                if other["phone"].get().strip() == record.phone:
+                    raise ToolError("SĐT trùng máy khác")
+                try:
+                    other_token = otp_token(other["otp_url"].get())
+                except ToolError:
+                    continue
+                if other_token == token:
+                    raise ToolError("URL OTP trùng máy khác")
         except (ToolError, ValueError) as exc:
             self.run_note.configure(text=f"Máy {index + 1}: {exc}", text_color=RED)
             return
-        if self.draft.locked:
+        if self.draft.locked and index in self.jobs:
             self._mark_locked_row_dirty(index)
         else:
-            self.draft.account_count = max(self.draft.account_count, index + 1)
-            self.count.set(str(max(int(self.count.get()), index + 1)))
+            self.draft.extend("account", max(self.draft.account_count, index + 1))
+            current = self.count.get()
+            if isinstance(current, str) and current.isdigit():
+                self.count.set(str(max(int(current), index + 1)))
         row = self.values[index]
+        if (not record.two_fa and row["phone"].get().strip() == record.phone
+                and row["otp_url"].get().strip() == record.otp_url):
+            record = replace(record, two_fa=row["two_fa"].get())
         for key, value in (("phone", record.phone), ("amazon_password", record.password),
                            ("full_name", record.full_name), ("card", record.card),
-                           ("otp_url", record.otp_url)):
+                           ("otp_url", record.otp_url), ("two_fa", record.two_fa)):
             row[key].set(value)
         self.otp_codes[index] = ""
         self.otp_status[index] = "Chưa yêu cầu mã"
@@ -852,10 +961,10 @@ class Window:
             self.run_note.configure(text="Dừng riêng máy này trước khi xóa dữ liệu",
                                     text_color=RED)
             return
-        if self.draft.locked:
+        if self.draft.locked and index in self.jobs:
             self._mark_locked_row_dirty(index)
         keys = REPAIR_KEYS if proxy_editable else (
-            "phone", "amazon_password", "full_name", "card", "otp_url")
+            "phone", "amazon_password", "full_name", "card", "otp_url", "two_fa")
         for key in keys:
             self.values[index][key].set("")
         self.otp_codes[index] = ""
@@ -863,12 +972,14 @@ class Window:
         if proxy_editable:
             self.proxy_line.delete(0, "end")
         self.single_account_line.delete(0, "end")
-        self.run_note.configure(text=f"Đã xóa {'dữ liệu' if proxy_editable else 'Amazon'} Máy {index + 1}; nhập lại rồi bấm Tiếp tục",
+        action = "Tiếp tục" if index in getattr(self, "jobs", {}) else "Chạy"
+        self.run_note.configure(text=f"Đã xóa {'dữ liệu' if proxy_editable else 'Amazon'} Máy {index + 1}; nhập lại rồi bấm {action}",
                                 text_color=BLUE)
         self._refresh_devices()
 
     def _empty_data_slots(self, keys) -> list[int]:
         return [index for index, row in enumerate(self.values)
+                if not self.draft.locked or index not in self.jobs
                 if not any(row[key].get().strip() for key in keys)]
 
     @staticmethod
@@ -880,36 +991,71 @@ class Window:
         return "Máy " + ", ".join(str(index + 1) for index in slots)
 
     def _plan_account_append(self, records):
-        keys = ("phone", "amazon_password", "full_name", "card", "otp_url")
+        keys = ("phone", "amazon_password", "full_name", "card", "otp_url", "two_fa")
+        def waiting_morelogin(index):
+            if not (getattr(getattr(self, 'settings', None), 'morelogin_enabled', False)
+                    and self.draft.locked):
+                return False
+            job = getattr(self, 'jobs', {}).get(index)
+            return (job is not None and job.account is None
+                    and self._can_edit_account_row(index))
         by_phone = {}
         by_token = {}
-        for row in self.values:
+        for index, row in enumerate(self.values):
             data = tuple(row[key].get().strip() if key in {"phone", "otp_url"}
                          else row[key].get() for key in keys)
             if data[0]:
-                by_phone[data[0]] = data
+                by_phone[data[0]] = (index, data)
             try:
-                by_token[otp_token(data[-1])] = data
+                by_token[otp_token(data[4])] = (index, data)
             except ToolError:
                 pass
+        updates = {}
         new_records = []
         for record in records:
             data = (record.phone, record.password, record.full_name,
-                    record.card, record.otp_url)
+                    record.card, record.otp_url, record.two_fa)
             token = otp_token(record.otp_url)
             previous = [value for value in (by_phone.get(record.phone),
                                             by_token.get(token)) if value is not None]
             if previous:
-                if any(value != data for value in previous):
-                    raise ToolError("SĐT hoặc URL OTP đã có với dữ liệu khác; hãy sửa đúng một máy")
+                if len({index for index, _ in previous}) != 1:
+                    raise ToolError("SĐT và URL OTP đang thuộc hai máy khác nhau")
+                index, old_data = previous[0]
+                if index == -1:
+                    if old_data != data:
+                        raise ToolError("SĐT hoặc URL OTP lặp với dữ liệu khác trong bảng dán")
+                    continue
+                if self.draft.locked and index in self.jobs and not waiting_morelogin(index):
+                    continue  # A running job keeps its original row snapshot.
+                if not record.two_fa and old_data[0] == record.phone and old_data[4] == record.otp_url:
+                    record = replace(record, two_fa=old_data[5])
+                    data = (*data[:5], record.two_fa)
+                if old_data != data:
+                    if old_data[0] != record.phone and by_phone.get(old_data[0], (None,))[0] == index:
+                        by_phone.pop(old_data[0])
+                    try:
+                        old_token = otp_token(old_data[4])
+                    except ToolError:
+                        old_token = None
+                    if old_token != token and old_token is not None and \
+                            by_token.get(old_token, (None,))[0] == index:
+                        by_token.pop(old_token)
+                    updates[index] = record
+                    by_phone[record.phone] = (index, data)
+                    by_token[token] = (index, data)
                 continue  # A cumulative paste includes rows already assigned.
-            by_phone[record.phone] = data
-            by_token[token] = data
+            by_phone[record.phone] = (-1, data)
+            by_token[token] = (-1, data)
             new_records.append(record)
         slots = self._empty_data_slots(keys)
+        slots += [index for index, row in enumerate(self.values)
+                  if waiting_morelogin(index) and
+                  not any(row[key].get().strip() for key in keys)]
+        slots = sorted(set(slots))
         if len(new_records) > len(slots):
             raise ToolError(f"Chỉ còn {len(slots)} máy trống cho thông tin Amazon; dữ liệu cũ được giữ nguyên")
-        return slots[:len(new_records)], new_records
+        return list(updates) + slots[:len(new_records)], list(updates.values()) + new_records
 
     def _plan_proxy_append(self, proxies):
         keys = ("host", "port", "username", "proxy_password")
@@ -942,7 +1088,7 @@ class Window:
         assigned, extras, count, new_proxies = (plan if plan is not None else
                                                 self._plan_proxy_append(proxies))
         if new_proxies:
-            self.draft.replace("proxy", count)
+            self.draft.extend("proxy", count)
         for index, value in zip(assigned, new_proxies):
             target = self.values[index]
             target["host"].set(value.host)
@@ -979,14 +1125,17 @@ class Window:
         slots, new_records = (self._plan_account_append(records) if slots is None
                               else slots)
         if new_records:
-            self.draft.replace("account", max(self.draft.account_count, slots[-1] + 1))
+            self.draft.extend("account", max(self.draft.account_count, slots[-1] + 1))
         for index, record in zip(slots, new_records):
+            if self.draft.locked and index in self.jobs:
+                self._mark_locked_row_dirty(index)
             target = self.values[index]
             target["phone"].set(record.phone)
             target["amazon_password"].set(record.password)
             target["full_name"].set(record.full_name)
             target["card"].set(record.card)
             target["otp_url"].set(record.otp_url)
+            target["two_fa"].set(record.two_fa)
             self.otp_status[index] = "Chưa yêu cầu mã"
             self.otp_codes[index] = ""
         self.count.set(str(max(int(self.count.get()), self.draft.count)))
@@ -1005,7 +1154,9 @@ class Window:
 
     def _apply_spare_text(self, content: str) -> None:
         try:
-            proxies = parse_column("proxy", content)
+            proxies = extract_valid_proxies(content)
+            if not proxies:
+                raise ToolError("Không thấy proxy hợp lệ trong nội dung dán")
             added = self.proxy_reserve.add(proxies,
                                            forbidden=self._assigned_proxies())
         except (ToolError, ValueError) as exc:
@@ -1023,8 +1174,6 @@ class Window:
             self._apply_spare_text(content)
             return
         try:
-            if self.draft.locked:
-                raise ToolError("Mẻ đã chạy; bấm Mẻ mới để nhập dữ liệu khác")
             proxies, accounts = parse_bulk_payload(content)
             proxy_plan = self._plan_proxy_append(proxies) if proxies else None
             account_slots = self._plan_account_append(accounts) if accounts else None
@@ -1077,7 +1226,7 @@ class Window:
             copied = self.root.clipboard_get()
         except tk.TclError:
             return None
-        if self.draft.locked:
+        if self.draft.locked and self.selected in self.jobs:
             if "\n" in copied or "\r" in copied:
                 self.run_note.configure(
                     text=f"Mẻ đã chạy; chỉ dán một giá trị vào Máy {self.selected + 1}",
@@ -1114,7 +1263,7 @@ class Window:
             self.run_note.configure(text=str(exc), text_color=RED)
             return "break"
         slots = slots[:len(parsed)]
-        self.draft.replace("account", max(self.draft.account_count, slots[-1] + 1))
+        self.draft.extend("account", max(self.draft.account_count, slots[-1] + 1))
         for index, value in zip(slots, parsed):
             self.values[index][key].set(value)
         self.count.set(str(max(int(self.count.get()), slots[-1] + 1)))
@@ -1139,7 +1288,7 @@ class Window:
 
     def _accept_proxy_text(self, raw: str) -> None:
         try:
-            if self.draft.locked:
+            if self.draft.locked and self.selected in self.jobs:
                 if not self._can_edit_locked_row(self.selected):
                     raise ToolError("Máy này đã có Profile hoặc đang chạy; không thể đổi proxy ở bước này")
                 parsed = parse_column("proxy", raw)
@@ -1166,9 +1315,11 @@ class Window:
             else:
                 empty = self._empty_data_slots(("host", "port", "username",
                                                 "proxy_password"))
-                target_index = (self.selected if self.selected in empty or not empty
+                target_index = (self.selected if (self.draft.locked and
+                                self.selected not in self.jobs) or
+                                self.selected in empty or not empty
                                 else empty[0])
-                self.draft.replace("proxy", max(self.draft.proxy_count, target_index + 1))
+                self.draft.extend("proxy", max(self.draft.proxy_count, target_index + 1))
         except (ToolError, ValueError) as exc:
             self.run_note.configure(text=str(exc), text_color=RED)
             return
@@ -1194,16 +1345,24 @@ class Window:
             self._refresh_after_id = self.root.after(40, self._delayed_refresh)
 
     def _on_row_value_changed(self, index: int, key: str) -> None:
-        if (not self.draft.locked and key in
-                {"phone", "amazon_password", "full_name", "card", "otp_url"} and
+        pending = not self.draft.locked or index not in self.jobs
+        if (pending and key in
+                {"phone", "amazon_password", "full_name", "card", "otp_url", "two_fa"} and
                 index >= self.draft.account_count and
                 self.values[index][key].get().strip()):
-            self.draft.replace("account", index + 1)
+            self.draft.extend("account", index + 1)
+            self.count.set(str(max(int(self.count.get()), index + 1)))
+        if (self.draft.locked and pending and key in
+                {"host", "port", "username", "proxy_password"} and
+                index >= self.draft.proxy_count and
+                self.values[index][key].get().strip()):
+            self.draft.extend("proxy", index + 1)
             self.count.set(str(max(int(self.count.get()), index + 1)))
         can_edit = (self._can_edit_locked_row(index) if key in
                     {"host", "port", "username", "proxy_password"} else
                     self._can_edit_account_row(index))
-        if self.draft.locked and key in REPAIR_KEYS and index == self.selected and can_edit:
+        if (self.draft.locked and index in self.jobs and key in REPAIR_KEYS
+                and index == self.selected and can_edit):
             self._mark_locked_row_dirty(index)
             if key == "otp_url":
                 self.otp_codes[index] = ""
@@ -1232,6 +1391,13 @@ class Window:
         self._refresh_after_id = None
         self._refresh_devices()
 
+    def _on_count_selected(self, value: str) -> None:
+        if self.draft.locked and self.jobs:
+            minimum = max(self.jobs) + 1
+            if int(value) < minimum:
+                self.count.set(str(minimum))
+        self._refresh_devices()
+
     def _refresh_devices(self) -> None:
         if self._refresh_after_id is not None:
             self.root.after_cancel(self._refresh_after_id)
@@ -1243,16 +1409,17 @@ class Window:
                         for session in self.post_menu_sessions.values()) or any(
                             worker.is_alive() for worker in
                             getattr(self, "preparation_retry_workers", {}).values())
-        has_post_menu = bool(self.post_menu_sessions)
-        partial_jobs = self.draft.locked and any(
-            index not in self.jobs for index in range(active))
-        issue = self._input_issue()
+        ready_jobs, ready_issue = self._ready_new_jobs()
+        issue = "" if ready_jobs else self._input_issue() or ready_issue
+        stop_draining = self._stopping_workers_busy()
         if self.registry_error:
             validation = self.registry_error
         elif self.draft.locked:
             validation = (f"Mẻ đang chạy · tối đa {self.run_group_size} máy Running tự động · "
-                          f"{active} Profile" if self.running else
-                          f"Mẻ đã khóa · {active} máy · bấm Mẻ mới để nhập mẻ tiếp theo")
+                          f"{len(ready_jobs)} máy mới đã sẵn sàng" if self.running else
+                          f"Mẻ đang mở · {len(ready_jobs)} máy mới sẵn sàng Chạy")
+            if not ready_jobs and ready_issue:
+                validation = ready_issue
         elif issue:
             validation = issue
         elif self.settings.account_flow_mode in WEB_FLOW_MODES:
@@ -1265,10 +1432,13 @@ class Window:
                         not self.draft.proxy_count and not self.draft.account_count else
                         RED if issue else GREEN if not self.draft.locked else MUTED),
         )
+        can_launch = (not self.running and not self.attach_in_progress and
+                      not self.registry_error and bool(ready_jobs) and
+                      not stop_draining and not self._previous_work_busy())
         self.run_button.configure(
-            text=f"Chạy {active} máy",
-            state="disabled" if self.running or self.attach_in_progress or post_busy or has_post_menu or partial_jobs or issue or self._previous_work_busy() else "normal",
-            fg_color=SECONDARY if self.running or self.attach_in_progress or post_busy or has_post_menu or partial_jobs or issue else CONTINUE_BG,
+            text=f"Chạy {len(ready_jobs)} máy" if ready_jobs else "Chạy máy mới",
+            state="normal" if can_launch else "disabled",
+            fg_color=CONTINUE_BG if can_launch else SECONDARY,
             text_color=INK,
         )
         self.stop_button.configure(state="normal" if self.running or post_busy else "disabled")
@@ -1313,6 +1483,8 @@ class Window:
                 hover_color=STOP_HOVER if can_stop else SECONDARY_HOVER)
         self._refresh_table()
         self._set_editing(not self.draft.locked)
+        if stop_draining:
+            self._schedule_refresh()
 
     def _input_issue(self) -> str:
         if self.registry is None:
@@ -1323,9 +1495,10 @@ class Window:
         active = int(self.count.get())
         if self.draft.proxy_count and self.draft.proxy_count < active:
             return f"Cần ít nhất {active} proxy; hiện có {self.draft.proxy_count}"
-        if mode not in {CHANGE_US_FROM_START, *WEB_FLOW_MODES} and self.draft.account_count == 0:
-            return "Chưa có hàng Amazon nào; dán đủ thông tin cho mọi máy trước khi Chạy mẻ"
-        if mode not in {CHANGE_US_FROM_START, *WEB_FLOW_MODES} and self.draft.account_count != active:
+        morelogin = getattr(getattr(self, 'settings', None), 'morelogin_enabled', False)
+        if not morelogin and mode not in {CHANGE_US_FROM_START, *WEB_FLOW_MODES} and self.draft.account_count == 0:
+            return "Chưa có hàng Amazon nào; dán thông tin vào máy cần Chạy"
+        if not morelogin and mode not in {CHANGE_US_FROM_START, *WEB_FLOW_MODES} and self.draft.account_count != active:
             return f"Thông tin Amazon có {self.draft.account_count} hàng, cần {active}"
         for index in range(active):
             row = self.values[index]
@@ -1338,7 +1511,7 @@ class Window:
                             row["proxy_password"].get())
             except (ToolError, ValueError) as exc:
                 return f"Máy {index + 1}: {exc}"
-        if mode in {CHANGE_US_FROM_START, *WEB_FLOW_MODES}:
+        if morelogin or mode in {CHANGE_US_FROM_START, *WEB_FLOW_MODES}:
             return ""
         required_account_keys = ("phone", "amazon_password", "full_name", "otp_url")
         account_rows = [any(self.values[i][key].get() for key in
@@ -1418,7 +1591,8 @@ class Window:
             return
         self.selected = index
         self.single_account_line.delete(0, "end")
-        if not self.draft.locked:
+        if (not self.draft.locked or index not in getattr(self, "jobs", {})) and \
+                hasattr(self, "proxy_line"):
             self.proxy_line.delete(0, "end")
         for key, entry in self.detail_entries.items():
             entry.configure(textvariable=self.values[index][key])
@@ -1430,6 +1604,7 @@ class Window:
         self.apply_single_account_button.configure(text="Điền dữ liệu")
         self.clear_selected_button.configure(text="Xóa dữ liệu")
         self._refresh_otp_detail()
+        self._refresh_two_fa_detail()
         self._refresh_devices()
 
     def _reset(self) -> None:
@@ -1440,7 +1615,7 @@ class Window:
         if busy and not self.cancel.is_set():
             return
         workers = [getattr(self, "batch_worker", None), getattr(self, "attach_worker", None),
-                   *self.post_menu_workers.values(),
+                   *getattr(self, "post_menu_workers", {}).values(),
                    *getattr(self, "preparation_retry_workers", {}).values()]
         self._draining_workers = [worker for worker in
             [*getattr(self, "_draining_workers", []), *workers]
@@ -1452,6 +1627,15 @@ class Window:
         self._pending_retries = set()
         self._edited_locked_rows = set()
         self.preparation_retry_workers = {}
+        self._retired_morelogin_states = [*getattr(self, '_retired_morelogin_states', []),
+                                          *getattr(self, 'morelogin_create_states', {}).values()]
+        self.morelogin_create_states = {}
+        self.morelogin_start_coordinator = None
+        self.morelogin_busy = {}
+        self.morelogin_resume_after_stop = set()
+        self.morelogin_flow_settings = {}
+        if not self._draining_workers:
+            self._close_retired_morelogin_bridges()
         # Old workers retain their old queues/dictionaries. Late results must
         # never enter a new draft or attach a serial to the new machine rows.
         self.events = queue.Queue()
@@ -1496,12 +1680,32 @@ class Window:
         self.run_note.configure(text=("Có thể nhập mẻ mới · đang chờ tác vụ cũ dừng hẳn"
                                      if self._previous_work_busy() else "Sẵn sàng nhập liệu"), text_color=MUTED)
 
+    def _close_retired_morelogin_bridges(self) -> None:
+        retired = getattr(self, '_retired_morelogin_states', [])
+        self._retired_morelogin_states = []
+        if retired:
+            def close_all():
+                for state in retired:
+                    close_bridge(state)
+            threading.Thread(target=close_all, daemon=True).start()
+
     def _previous_work_busy(self) -> bool:
         return any(worker.is_alive() for worker in getattr(self, "_draining_workers", []))
+
+    def _stopping_workers_busy(self) -> bool:
+        if not self.cancel.is_set():
+            return False
+        workers = [getattr(self, "batch_worker", None), getattr(self, "attach_worker", None),
+                   *self.post_menu_workers.values(),
+                   *getattr(self, "preparation_retry_workers", {}).values()]
+        return any(worker is not None and worker.is_alive() for worker in workers)
 
     def _may_continue(self, index: int, state: str, issue: bool) -> bool:
         if self._previous_work_busy() or self.attach_in_progress:
             return False
+        if (getattr(getattr(self, 'settings', None), 'morelogin_enabled', False) and
+                index in self.jobs and state == 'stop_requested'):
+            return index not in self.morelogin_resume_after_stop
         session = self.post_menu_sessions.get(index)
         if session is not None:
             if index in self.post_menu_resume_after_stop:
@@ -1518,12 +1722,14 @@ class Window:
             return index in self.jobs and state != "menu_only" and (
                 not self.running or state in {"error", "uncertain", "stopped",
                                               "retry_queued", "queued",
-                                              "post_paused", "post_stopped"})
+                                              "post_paused", "post_stopped", "morelogin_needs_account"})
         return not self.running and not issue
 
     def _can_edit_locked_row(self, index: int) -> bool:
-        if not self.draft.locked or index not in self.jobs:
+        if not self.draft.locked:
             return False
+        if index not in self.jobs:
+            return True
         if self.status[index][1] not in {"error", "stopped", "retry_queued"}:
             return False
         if index in self.phone_serials or index in self.post_menu_sessions:
@@ -1541,10 +1747,12 @@ class Window:
                 not item.get("device_id"))
 
     def _can_edit_account_row(self, index: int) -> bool:
-        if not self.draft.locked or index not in self.jobs:
+        if not self.draft.locked:
             return False
+        if index not in self.jobs:
+            return True
         if self.status[index][1] not in {"error", "uncertain", "stopped",
-                                         "retry_queued", "post_paused", "post_stopped"}:
+                                         "retry_queued", "post_paused", "post_stopped", "morelogin_wait", "morelogin_running_wait", "morelogin_needs_account"}:
             return False
         session = self.post_menu_sessions.get(index)
         if session is not None and session.state == "RUNNING":
@@ -1558,16 +1766,18 @@ class Window:
 
     def _set_editing(self, enabled: bool) -> None:
         state = "normal" if enabled else "disabled"
+        can_append = enabled or any(index not in self.jobs
+                                    for index in range(len(self.values)))
         proxy_editable = enabled or self._can_edit_locked_row(self.selected)
         account_editable = enabled or self._can_edit_account_row(self.selected)
         proxy_state = "normal" if proxy_editable else "disabled"
         account_state = "normal" if account_editable else "disabled"
-        display_state = (state, proxy_state, account_state, self.selected)
+        display_state = (state, can_append, proxy_state, account_state, self.selected)
         if getattr(self, "_editing_display_state", None) == display_state:
             return
         self._editing_display_state = display_state
         for kind, box in self.bulk_boxes.items():
-            box.configure(state="normal" if kind == "spare" else state)
+            box.configure(state="normal" if kind == "spare" or can_append else "disabled")
         for key, entry in self.detail_entries.items():
             if key != "profile_name":
                 entry.configure(state=(proxy_state if key in
@@ -1579,7 +1789,7 @@ class Window:
             state="normal" if proxy_editable or account_editable else "disabled",
             text="Xóa Amazon" if account_editable and not proxy_editable
                  else "Xóa dữ liệu")
-        self.count_menu.configure(state=state)
+        self.count_menu.configure(state="normal" if can_append else "disabled")
         if hasattr(self, "proxy_paste_heading"):
             self.proxy_paste_heading.configure(
                 text=(f"Dán 1 proxy cho Máy {self.selected + 1}" if proxy_editable and not enabled else
@@ -1591,6 +1801,37 @@ class Window:
                       "Nhiều proxy cách nhau bằng dấu cách hoặc xuống dòng: tự chia Máy 1–12."
                       if enabled else
                       "Proxy đã gắn vào Profile; có thể sửa thông tin Amazon ở dưới khi máy dừng/lỗi."))
+
+    def _show_platform_name(self) -> None:
+        name = 'MoreLogin' if self.settings.morelogin_enabled else 'Swarmote'
+        self.platform_label.configure(text=name)
+        self.root.title(f'{name} · Amazon workspace')
+
+    def _show_morelogin_panel(self) -> None:
+        self.morelogin_panel.pack(before=self.work_area.master, fill="x", padx=12, pady=(8, 0))
+
+    def _refresh_morelogin(self) -> None:
+        if not self.settings.morelogin_enabled:
+            return
+        self.morelogin_generation += 1
+        generation = self.morelogin_generation
+        token = self.morelogin_token.get()
+        self.morelogin_status.configure(text="MoreLogin · đang kết nối...")
+        def worker():
+            try:
+                self.morelogin_events.put((generation, list_cloud_phones(token), None))
+            except MoreLoginError as exc:
+                self.morelogin_events.put((generation, None, str(exc)))
+            except Exception:
+                self.morelogin_events.put((generation, None, "Không đọc được danh sách Cloud Phone"))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _morelogin_pending(self) -> bool:
+        if not getattr(getattr(self, "settings", None), "morelogin_enabled", False):
+            return False
+        self.run_note.configure(text="MoreLogin đã chọn · chờ hướng dẫn các bước thao tác Cloud Phone",
+                                text_color=BLUE)
+        return True
 
     def _open_settings(self) -> None:
         current = getattr(self, "settings_window", None)
@@ -1614,6 +1855,15 @@ class Window:
                             scrollbar_button_color=SCROLLBAR,
                             scrollbar_button_hover_color=SCROLLBAR_HOVER)
         card.pack(fill="both", expand=True, padx=16, pady=16)
+        morelogin_enabled = tk.BooleanVar(value=self.settings.morelogin_enabled)
+        ctk.CTkSwitch(
+            card, text="MoreLogin Cloud Phone", variable=morelogin_enabled,
+            onvalue=True, offvalue=False, text_color=BODY, fg_color=BORDER,
+            progress_color=BLUE, button_color=WHITE,
+            font=ctk.CTkFont("Segoe UI", 13, weight="normal"),
+        ).pack(anchor="w", padx=22, pady=(18, 3))
+        self._label(card, "Bật: kết nối MoreLogin · Tắt: dùng Swarmote.",
+                    12, color=MUTED).pack(anchor="w", padx=22)
         self._label(card, "Mở máy sau khi tạo Profile", 19,
                     color=INK, weight="normal").pack(anchor="w", padx=22, pady=(20, 8))
         self._label(card, "Số máy Running đồng thời (1–12)", 13,
@@ -1758,12 +2008,28 @@ class Window:
         ).pack(anchor="w", padx=22, pady=(14, 3))
         self._label(card, "Sau b12 mở menu, bấm Tiếp tục để chạy từ b13.",
                     12, color=MUTED).pack(anchor="w", padx=22)
+        two_fa_enabled = tk.BooleanVar(value=self.settings.two_fa_enabled)
+        ctk.CTkSwitch(
+            card, text="2FA",
+            variable=two_fa_enabled, onvalue=True, offvalue=False,
+            text_color=BODY, fg_color=BORDER,
+            progress_color=BLUE, button_color=WHITE,
+            font=ctk.CTkFont("Segoe UI", 13, weight="normal"),
+        ).pack(anchor="w", padx=22, pady=(14, 3))
+        self._label(card, "Chỉ áp dụng cho Tạo và Đăng nhập trên app.",
+                    12, color=MUTED).pack(anchor="w", padx=22)
         self._label(card, "Áp dụng cho các máy bắt đầu luồng Amazon sau khi lưu.",
                     12, color=MUTED).pack(anchor="w", padx=22)
 
         def save() -> None:
             if self.running:
                 messagebox.showerror("Mẻ đang chạy", "Đổi Settings sau khi mẻ kết thúc")
+                return
+            platform_changed = morelogin_enabled.get() != self.settings.morelogin_enabled
+            if platform_changed and (self.jobs or self.attach_in_progress or
+                                     any(w.is_alive() for w in self.post_menu_workers.values()) or
+                                     any(w.is_alive() for w in self.preparation_retry_workers.values())):
+                messagebox.showerror("Không thể đổi nền tảng", "Mẻ hiện tại đang có máy; giữ nền tảng của mẻ và chuyển khi bắt đầu mẻ mới.")
                 return
             try:
                 followup = ("address_and_card" if address_card.get() else
@@ -1773,13 +2039,23 @@ class Window:
                              CHANGE_US_FROM_START if change_us_mode.get() else
                              "login" if login_mode.get() else "create")
                 updated = AppSettings(int(group_size.get()), hide_creation.get(),
-                                      flow_mode, followup, pause_before_b13.get())
+                                      flow_mode, followup, pause_before_b13.get(),
+                                      two_fa_enabled.get(), morelogin_enabled.get())
                 save_settings(updated)
             except (ToolError, OSError, ValueError) as exc:
                 messagebox.showerror("Không lưu được Settings", str(exc))
                 return
             self.settings = updated
             dialog.destroy()
+            self._show_platform_name()
+            if platform_changed:
+                self.morelogin_generation += 1
+                if updated.morelogin_enabled:
+                    self._show_morelogin_panel()
+                    self._refresh_morelogin()
+                else:
+                    self.morelogin_panel.pack_forget()
+                    self.morelogin_phones = []
             mode_label = ("Đăng nhập bằng web" if updated.account_flow_mode == LOGIN_BY_WEB
                           else "Reg bằng web · Browser b1–b9" if updated.account_flow_mode == REG_BY_WEB
                           else "Đổi US từ đầu · b1–b17" if updated.account_flow_mode == CHANGE_US_FROM_START
@@ -1790,7 +2066,8 @@ class Window:
             if updated.account_flow_mode == "create" and updated.pause_before_b13:
                 mode_label += " · dừng trước b13"
             self.run_note.configure(
-                text=f"Đã lưu: tối đa {updated.start_group_size} máy Running tự động · {mode_label}",
+                text=("MoreLogin · chờ hướng dẫn các bước thao tác" if updated.morelogin_enabled else
+                      f"Đã lưu: tối đa {updated.start_group_size} máy Running tự động · {mode_label}"),
                 text_color=GREEN,
             )
 
@@ -1822,7 +2099,7 @@ class Window:
             account = (self._account_for_profile(index)
                        if previous.account is not None or
                        any(row[key].get() for key in
-                           ("phone", "amazon_password", "full_name", "card", "otp_url"))
+                           ("phone", "amazon_password", "full_name", "card", "otp_url", "two_fa"))
                        else None)
         if account is not None:
             token = otp_token(account.otp_url)
@@ -1838,6 +2115,60 @@ class Window:
         self._edited_locked_rows.discard(index)
 
     def _continue_profile(self, index: int) -> None:
+        session = getattr(self, 'post_menu_sessions', {}).get(index)
+        if (getattr(getattr(self, 'settings', None), 'morelogin_enabled', False) and
+                session is not None and session.state == 'PAUSED'):
+            worker = self.post_menu_workers.get(index)
+            if worker is not None and worker.is_alive():
+                self.root.after(100, lambda: self._continue_profile(index))
+                return
+            if index in self._edited_locked_rows:
+                try:
+                    self._sync_edited_locked_row(index)
+                except ToolError as exc:
+                    self.status[index] = (str(exc), 'error')
+                    self._refresh_devices()
+                    return
+            if self.running:
+                self._start_morelogin_manual(index)
+            else:
+                self._launch_morelogin([index], manual_override=True)
+            return
+        if (getattr(getattr(self, 'settings', None), 'morelogin_enabled', False) and
+                session is None):
+            state = self.morelogin_create_states.get(index)
+            if state is not None and state.menu_ready and index in self.phone_serials:
+                try:
+                    if index in self._edited_locked_rows:
+                        self._sync_edited_locked_row(index)
+                    if self.jobs[index].account is None:
+                        self._edited_locked_rows.add(index)
+                        self._sync_edited_locked_row(index)
+                    if self.jobs[index].account is None:
+                        raise ToolError('Chưa có thông tin Amazon của máy này')
+                except ToolError as exc:
+                    self.status[index] = (str(exc), 'morelogin_needs_account')
+                    self._refresh_devices()
+                    return
+                if self.running:
+                    self._start_morelogin_manual(index)
+                else:
+                    self._launch_morelogin([index], manual_override=True)
+            elif state is not None and not state.menu_ready:
+                active = self.morelogin_busy.get(index)
+                if active is not None and active.is_set():
+                    event = self.phone_stop_after_step.get(index)
+                    if event is not None and event.is_set():
+                        self.morelogin_resume_after_stop.add(index)
+                        self.status[index] = (f'Máy {index + 1} sẽ tiếp tục sau khi dừng', 'resume_queued')
+                        self._refresh_devices()
+                elif self.running:
+                    self._start_morelogin_manual(index)
+                else:
+                    self._launch_morelogin([index], manual_override=True)
+            else:
+                self._morelogin_pending()
+            return
         if self._previous_work_busy():
             self.run_note.configure(text="Đang chờ tác vụ mẻ cũ dừng hẳn", text_color=MUTED)
             return
@@ -1868,11 +2199,6 @@ class Window:
                 self._refresh_devices()
                 return
             if session.state == "PAUSED":
-                if (session.last_error.startswith(("b11 nhập OTP:",
-                                                   "b14 lấy và nhập OTP:")) and
-                        "Không đọc được OTP bằng trình duyệt" in session.last_error):
-                    if not self._read_browser_otp(index):
-                        return
                 self.phone_stop_after_step.setdefault(index, threading.Event()).clear()
                 select_manual()
                 self._start_post_menu(index)
@@ -1987,7 +2313,7 @@ class Window:
         pythoncom.CoInitializeEx(pythoncom.COINIT_MULTITHREADED)
         try:
             def emit(index, message, state, name):
-                if state == "done":
+                if state in {"done", "live_resume_ready"}:
                     context["opened"].setdefault(index, time.monotonic())
                 context["events"].put((index, message, state, name))
             retry_preparation(job, context["registry"], emit, context["stop"],
@@ -2044,6 +2370,7 @@ class Window:
         self.cancel.set()
         getattr(self, "_pending_retries", set()).clear()
         self.post_menu_resume_after_stop.clear()
+        getattr(self, 'morelogin_resume_after_stop', set()).clear()
         for event in self.post_menu_stops.values():
             event.set()
         self.run_note.configure(text="Đã yêu cầu dừng · có thể bấm Làm lại để nhập mẻ mới", text_color=MUTED)
@@ -2101,9 +2428,11 @@ class Window:
             raise ToolError(f"{label}: mật khẩu không được trống, chỉ nhận ASCII không dấu cách")
         url = validate_otp_url(row["otp_url"].get())
         card = validate_card(row["card"].get()) if row["card"].get() else ""
-        return AccountData(phone, name, password, url, card)
+        return AccountData(phone, name, password, url, card, two_fa=row["two_fa"].get())
 
     def _attach_from_menu(self) -> None:
+        if self._morelogin_pending():
+            return
         index = self.selected
         if (self.running or self.attach_in_progress or self._previous_work_busy() or
                 index not in self.post_menu_step_factories or index in self.jobs):
@@ -2137,6 +2466,7 @@ class Window:
             shell = open_adb_shell(name, profile["device_id"])
             phone = CloudPhone(shell["serial"])
             verify_menu_open(phone, name)
+            collapse_terminal_panel(name, profile["device_id"])
             output.put(("ready", account, phone.serial))
         except Exception as exc:
             reason = str(exc) if isinstance(exc, ToolError) else type(exc).__name__
@@ -2191,13 +2521,17 @@ class Window:
         finally:
             pythoncom.CoUninitialize()
 
-    def _start_post_menu(self, index: int, *, web_connected: bool = False) -> None:
+    def _start_post_menu(self, index: int, *, web_connected: bool = False,
+                         resume_current: bool = False) -> None:
         """Start the selected phone's Amazon or Browser steps."""
         existing_session = self.post_menu_sessions.get(index)
         job = self.jobs.get(index)
         registry = getattr(self, "registry", None)
         item = registry.get(job.batch_id, index) if job is not None and registry is not None else None
         mode = getattr(self, "settings", AppSettings()).account_flow_mode
+        morelogin_settings = getattr(self, 'morelogin_flow_settings', {}).get(index)
+        if morelogin_settings is not None:
+            mode = morelogin_settings.account_flow_mode
         if item is not None:
             mode = item.get("flow_mode", mode)
         if existing_session is not None and existing_session.registration.flow_mode != "auto":
@@ -2221,10 +2555,27 @@ class Window:
                              "stopped", f"q{index + 1}"))
             return
         serial = self.phone_serials.get(index)
+        if job is not None and job.account is None and morelogin_settings is not None and any(
+                self.values[index][key].get().strip() for key in
+                ('phone', 'amazon_password', 'full_name', 'card', 'otp_url', 'two_fa')):
+            try:
+                account = self._account_for_profile(index)
+                token = otp_token(account.otp_url)
+                if any(other.index != index and other.account is not None and
+                       otp_token(other.account.otp_url) == token for other in self.jobs.values()):
+                    raise ToolError(f'Máy {index + 1}: URL OTP trùng máy khác')
+                job = replace(job, account=account)
+                self.jobs[index] = job
+                self._edited_locked_rows.discard(index)
+            except ToolError as exc:
+                self.events.put((index, f'q{index + 1} · thông tin Amazon: {exc}',
+                                 'morelogin_needs_account', f'q{index + 1}'))
+                return
         if job is None or (job.account is None and not (change_us_mode or web_mode)):
             self.events.put((index,
                              f"q{index + 1} đã tới menu nhưng chưa có hàng Amazon trong mẻ",
-                             "menu_only", f"q{index + 1}"))
+                             "morelogin_needs_account" if morelogin_settings else "menu_only",
+                             f"q{index + 1}"))
             return
         if serial is None:
             self.events.put((index,
@@ -2240,15 +2591,22 @@ class Window:
             session.registration.create_address_proxy_prefix = prefix
         if session.state == "READY" and session.attempts == 0:
             session.registration.flow_mode = mode
-            session.registration.login_followup = self.settings.login_followup
+            session.registration.morelogin_country_fallback = morelogin_settings is not None
+            session_settings = morelogin_settings or self.settings
+            session.registration.login_followup = session_settings.login_followup
             session.registration.pause_before_b13 = (
-                mode == "create" and self.settings.pause_before_b13)
+                mode == "create" and session_settings.pause_before_b13)
+            session.registration.two_fa_enabled = (
+                mode in {"create", "login"} and session_settings.two_fa_enabled)
+            if (resume_current or (web_mode and web_connected and existing_session is None and
+                    (job.batch_id, index) in getattr(self, 'manual_slots', set()))):
+                session.state = "PAUSED"  # The first worker must reconcile the live screen.
         if session.state not in {"READY", "PAUSED"}:
             return
         worker = self.post_menu_workers.get(index)
         if worker is not None and worker.is_alive():
-            self.root.after(100, lambda slot=index, connected=web_connected:
-                            self._start_post_menu(slot, web_connected=connected))
+            self.root.after(100, lambda slot=index, connected=web_connected, resume=resume_current:
+                            self._start_post_menu(slot, web_connected=connected, resume_current=resume))
             return
         steps = self.post_menu_steps.get(index)
         if steps is None or session.bound_serial != serial:
@@ -2301,6 +2659,9 @@ class Window:
             "factories": self.post_menu_step_factories, "events": self.events,
             "otp": self.otp_events, "otp_status": self.otp_status_events,
             "after_step": self.phone_stop_after_step.setdefault(job.index, threading.Event())}
+        prior_error = session.last_error
+        offer_browser = (prior_error.startswith(('b11 nhập OTP:', 'b14 lấy và nhập OTP:')) and
+                         'Không đọc được OTP bằng trình duyệt' in prior_error)
         try:
             def route(current, active_job, deadline, active_stop):
                 if session.registration.flow_mode in {CHANGE_US_FROM_START, *WEB_FLOW_MODES}:
@@ -2314,8 +2675,26 @@ class Window:
             def reconcile(current, active_job, deadline, active_stop):
                 nonlocal steps
                 phone = CloudPhone(context["serials"][active_job.index])
+                if session.registration.flow_mode == CHANGE_US_FROM_START:
+                    target = resume_change_us_index(phone, steps, current, deadline,
+                                                    active_stop, session.registration, active_job)
+                    if (offer_browser and session.registration.resume_sms_needs_code and
+                            active_job.account is not None and not active_job.account.browser_otp):
+                        raise ToolError(OTP_RECOVERY_OFFER)
+                    if target == current and session.bound_serial == phone.serial:
+                        return None
+                    replacement = build_change_us_steps(
+                        phone, session.registration,
+                        lambda code, batch_id=active_job.batch_id, slot=job.index:
+                            context["otp"].put((batch_id, slot, code)),
+                        lambda status, batch_id=active_job.batch_id, slot=job.index:
+                            context["otp_status"].put((batch_id, slot, status)))
+                    context["steps"][job.index] = replacement
+                    session.bound_serial = phone.serial
+                    steps = replacement
+                    return target, replacement
                 if session.registration.flow_mode in WEB_FLOW_MODES:
-                    target = resume_web_index(phone, active_stop, session.registration)
+                    target = resume_web_index(phone, active_stop, session.registration, current=current)
                     if target == current and session.bound_serial == phone.serial:
                         return None
                     replacement = build_web_reg_steps(
@@ -2331,6 +2710,9 @@ class Window:
                 target = resume_common_index(phone, steps, current,
                                              deadline, active_stop,
                                              session.registration, active_job)
+                if (offer_browser and session.registration.resume_sms_needs_code and
+                        active_job.account is not None and not active_job.account.browser_otp):
+                    raise ToolError(OTP_RECOVERY_OFFER)
                 if target == current and session.bound_serial == phone.serial:
                     return None
                 factory = context["factories"][job.index]
@@ -2348,18 +2730,241 @@ class Window:
                 return target, replacement
 
             from .isolated_reader import phone_reader
-            with phone_reader(context["serials"][job.index], stop):
+            serial = context["serials"][job.index]
+            morelogin_state = getattr(self, 'morelogin_create_states', {}).get(job.index)
+            bridge = getattr(morelogin_state, 'bridge', None)
+            if bridge is not None and getattr(bridge, 'serial', None) == serial:
+                import os
+                reader_context = phone_reader(serial, stop, relay_owner_pid=os.getpid())
+            else:
+                reader_context = phone_reader(serial, stop)
+            with reader_context:
                 session.run(job, steps,
                             lambda index, message, state, name:
                                 context["events"].put((index, message, state, name)),
-                            stop, reconcile=(None if session.registration.flow_mode == CHANGE_US_FROM_START
-                                             else reconcile), route=route,
+                            stop, reconcile=reconcile, route=route,
                             stop_after_step=context.get("after_step"))
         finally:
             pythoncom.CoUninitialize()
 
+    def _batch_flow_mode(self) -> str:
+        if self.jobs:
+            saved = getattr(self, "run_flow_mode", None)
+            if saved:
+                return saved
+            if self.registry is not None:
+                first = next(iter(self.jobs.values()))
+                item = self.registry.get(first.batch_id, first.index)
+                if isinstance(item, dict) and item.get("flow_mode"):
+                    return item["flow_mode"]
+        return getattr(self, "settings", AppSettings()).account_flow_mode
+
+    def _ready_new_jobs(self) -> tuple[dict[int, RunJob], str]:
+        """Snapshot complete unstarted rows; leave partial rows editable."""
+        mode = self._batch_flow_mode()
+        ready: dict[int, RunJob] = {}
+        first_issue = ""
+        tokens = set()
+        for job in self.jobs.values():
+            if job.account is not None and job.account.otp_url:
+                try:
+                    tokens.add(otp_token(job.account.otp_url))
+                except ToolError:
+                    pass
+        for index in range(int(self.count.get())):
+            if index in self.jobs:
+                continue
+            row = self.values[index]
+            get = lambda key: row[key].get()
+            proxy_values = [get(key) for key in ("host", "port", "username", "proxy_password")]
+            if not all(value.strip() for value in proxy_values):
+                if not first_issue and any(value.strip() for value in proxy_values):
+                    first_issue = f"Máy {index + 1}: proxy chưa đủ"
+                continue
+            try:
+                proxy = ProxyConfig("socks5", proxy_values[0].strip(),
+                                    int(proxy_values[1]), proxy_values[2], proxy_values[3])
+            except (ToolError, ValueError) as exc:
+                if not first_issue:
+                    first_issue = f"Máy {index + 1}: {exc}"
+                continue
+            account_values = [get(key) for key in
+                              ("phone", "amazon_password", "full_name", "otp_url")]
+            required = (not getattr(getattr(self, 'settings', None), 'morelogin_enabled', False)
+                        and mode not in {CHANGE_US_FROM_START, *WEB_FLOW_MODES})
+            account = None
+            if required and not all(value.strip() for value in account_values):
+                if not first_issue:
+                    first_issue = f"Máy {index + 1}: thông tin Amazon chưa đủ"
+                continue
+            optional_account = (account_values[0].strip() and account_values[3].strip()
+                                and (mode == LOGIN_BY_WEB or account_values[2].strip()))
+            if required or optional_account:
+                try:
+                    phone = account_values[0].strip()
+                    name = account_values[2].strip()
+                    password = account_values[1]
+                    if not PHONE.fullmatch(phone):
+                        raise ToolError("số điện thoại sai định dạng")
+                    if mode != LOGIN_BY_WEB and (not name or len(name) > 100):
+                        raise ToolError("tên Amazon chưa hợp lệ")
+                    if mode not in {CHANGE_US_FROM_START, *WEB_FLOW_MODES} and (
+                            not password or any(ord(c) < 33 or ord(c) > 126 for c in password)):
+                        raise ToolError("mật khẩu không hợp lệ")
+                    url = validate_otp_url(account_values[3])
+                    token = otp_token(url)
+                    if token in tokens:
+                        raise ToolError("URL OTP trùng máy khác")
+                    card = validate_card(get("card")) if get("card") else ""
+                    account = AccountData(phone, name, password, url, card, two_fa=get("two_fa"))
+                    tokens.add(token)
+                except ToolError as exc:
+                    if required and not first_issue:
+                        first_issue = f"Máy {index + 1}: {exc}"
+                    if required:
+                        continue
+            ready[index] = RunJob(index, self.draft.batch_id, proxy, account=account)
+        return ready, first_issue
+
+    @staticmethod
+    def _run_morelogin_phone(job, name, state, coordinator, token, output, stop, phone_stop, busy, resumes, serials, opened):
+        active_stop = _CombinedStop(stop, phone_stop)
+        def progress(message):
+            output.put((job.index, f'{name} · {message}', 'running', name))
+        watching_viewer = False
+        def watch_viewer():
+            nonlocal watching_viewer
+            if not watching_viewer:
+                try:
+                    show_phone_window_async(name, active_stop)
+                    watching_viewer = True
+                except Exception:
+                    pass  # Window placement must not interrupt Amazon preparation.
+        try:
+            if not name:
+                raise MoreLoginError('Thiếu tên Profile')
+            create_cloud_phone(name, job.proxy, state, token, active_stop, progress)
+            coordinator.start(job.index, name, active_stop, progress, on_open=watch_viewer)
+            if not watching_viewer:
+                watch_viewer()
+            resuming = state.menu_ready
+            if resuming:
+                serial = connect_adb(state.phone_id, state, token, active_stop, progress).serial
+            else:
+                serial = prepare_amazon(state.phone_id, state, token, active_stop, progress)
+            if active_stop.is_set():
+                raise MoreLoginError('Đã dừng sau khi mở menu Amazon')
+            serials[job.index] = serial
+            opened[job.index] = time.monotonic()
+            output.put((job.index, f'{name} đã nối Amazon',
+                        'morelogin_resume_ready' if resuming else 'morelogin_menu_ready', name))
+        except (MoreLoginError, ToolError) as exc:
+            output.put((job.index, f'{name} · {exc}', 'stopped' if active_stop.is_set() else 'error', name))
+        except Exception:
+            output.put((job.index, f'{name} · chưa hoàn tất, kiểm tra MoreLogin', 'error', name))
+        finally:
+            busy.clear()
+            if job.index in resumes and not stop.is_set():
+                output.put((job.index, '', 'morelogin_manual_ready', None))
+
+    def _start_morelogin_manual(self, index: int) -> None:
+        if self.cancel.is_set() or index not in self.jobs:
+            return
+        busy = self.morelogin_busy.setdefault(index, threading.Event())
+        if busy.is_set():
+            return
+        state = self.morelogin_create_states[index]
+        job = self.jobs[index]
+        name = self.values[index]['profile_name'].get().strip()
+        token = self.morelogin_token.get()
+        coordinator = self.morelogin_start_coordinator
+        if coordinator is None:
+            coordinator = self.morelogin_start_coordinator = StartCoordinator(
+                self.morelogin_create_states, self.settings.start_group_size, token)
+        coordinator.register([index], manual=True, names={index: name})
+        phone_stop = self.phone_stop_after_step.setdefault(index, threading.Event())
+        phone_stop.clear()
+        self.morelogin_resume_after_stop.discard(index)
+        busy.set()
+        worker = threading.Thread(target=self._run_morelogin_phone,
+            args=(job, name, state, coordinator, token, self.events, self.cancel,
+                  phone_stop, busy, self.morelogin_resume_after_stop,
+                  self.phone_serials, self.menu_opened_at), daemon=True)
+        self.preparation_retry_workers[index] = worker
+        worker.start()
+        self.status[index] = (f'{name} · đang tiếp tục', 'running')
+        self._refresh_devices()
+
+    def _launch_morelogin(self, indices: list[int], *, manual_override: bool = False) -> None:
+        if self.running or self.attach_in_progress or self._previous_work_busy():
+            return
+        if self.settings.account_flow_mode in WEB_FLOW_MODES:
+            messagebox.showerror('MoreLogin chỉ chạy trên app',
+                                 'Tắt chế độ web trong Settings để dùng luồng Amazon trên app.')
+            return
+        if not self.jobs:
+            self.run_flow_mode = self.settings.account_flow_mode
+        ready, issue = self._ready_new_jobs()
+        missing = [index for index in indices if index not in self.jobs]
+        if any(index not in ready for index in missing):
+            messagebox.showerror('Dữ liệu chưa hợp lệ', issue or 'Máy chưa có proxy đầy đủ')
+            return
+        for index in missing:
+            self.jobs[index] = ready[index]
+        if not indices:
+            return
+        jobs = [self.jobs[index] for index in indices]
+        for job in jobs:
+            self.morelogin_create_states.setdefault(job.index, CreateState())
+            self.morelogin_flow_settings.setdefault(job.index, self.settings)
+            self.phone_stop_after_step.setdefault(job.index, threading.Event()).clear()
+        self.draft.locked = True
+        self._set_editing(False)
+        self.running = True
+        self.run_group_size = self.settings.start_group_size
+        self.cancel.clear()
+        self.run_button.configure(state='disabled')
+        self.settings_button.configure(state='disabled')
+        self.stop_button.configure(state='normal')
+        self.reset_button.configure(state='disabled')
+        self._refresh_devices()
+        self.run_note.configure(text='MoreLogin · đang kiểm tra proxy và tạo Profile', text_color=BLUE)
+        states = self.morelogin_create_states
+        output, stop, token = self.events, self.cancel, self.morelogin_token.get()
+        if self.morelogin_start_coordinator is None:
+            self.morelogin_start_coordinator = StartCoordinator(states, self.run_group_size, token)
+        coordinator = self.morelogin_start_coordinator
+        coordinator.limit = self.run_group_size
+        coordinator.token = token
+        names = {job.index: self.values[job.index]['profile_name'].get().strip() for job in jobs}
+        coordinator.register(indices, manual=manual_override, names=names)
+        phone_stops = {job.index: self.phone_stop_after_step[job.index] for job in jobs}
+        busy = {job.index: self.morelogin_busy.setdefault(job.index, threading.Event()) for job in jobs}
+        resumes = self.morelogin_resume_after_stop
+        serials, opened = self.phone_serials, self.menu_opened_at
+        for flag in busy.values():
+            flag.set()
+        def run_batch_morelogin():
+            try:
+                with ThreadPoolExecutor(max_workers=min(len(jobs), 12)) as pool:
+                    futures = [pool.submit(self._run_morelogin_phone, job, names[job.index],
+                        states[job.index], coordinator, token, output, stop,
+                        phone_stops[job.index], busy[job.index], resumes,
+                        serials, opened) for job in jobs]
+                    for future in as_completed(futures):
+                        future.result()
+            finally:
+                output.put((-1, 'MoreLogin · đã xử lý mở Amazon', 'finished', None))
+        self.batch_worker = threading.Thread(target=run_batch_morelogin, daemon=True)
+        self.batch_worker.start()
+
     def _start(self) -> None:
-        self._launch(list(range(int(self.count.get()))))
+        ready, issue = self._ready_new_jobs()
+        if not ready:
+            messagebox.showerror("Dữ liệu chưa hợp lệ", issue or self._input_issue() or
+                                 "Chưa có máy mới đủ dữ liệu để Chạy")
+            return
+        self._launch(list(ready))
 
     def _resume_restored(self) -> None:
         if self.restored_batch:
@@ -2369,48 +2974,42 @@ class Window:
                 self._launch(slots)
 
     def _launch(self, indices: list[int], *, manual_override: bool = False) -> None:
+        if getattr(getattr(self, 'settings', None), 'morelogin_enabled', False):
+            self._launch_morelogin(indices, manual_override=manual_override)
+            return
         if self.running or self.attach_in_progress or self._previous_work_busy():
+            return
+        if self._stopping_workers_busy():
+            self.run_note.configure(text="Đang chờ các máy dừng xong trước khi Chạy thêm",
+                                    text_color=MUTED)
             return
         if self.registry is None:
             messagebox.showerror("Danh sách Profile", self.registry_error)
             return
         try:
-            if not self.jobs:
-                issue = self._input_issue()
-                if issue:
-                    raise ToolError(issue)
-                for index in range(int(self.count.get())):
-                    values = {key: item.get() for key, item in self.values[index].items()}
-                    proxy = ProxyConfig("socks5", values["host"].strip(),
-                                        int(values["port"]), values["username"],
-                                        values["proxy_password"])
-                    account = (AccountData(
-                        values["phone"].strip(), values["full_name"].strip(),
-                        values["amazon_password"], values["otp_url"].strip(),
-                        values["card"].strip(),
-                    ) if values["phone"] and (self.settings.account_flow_mode not in WEB_FLOW_MODES or
-                         values["otp_url"] and (self.settings.account_flow_mode == LOGIN_BY_WEB or
-                                                  values["full_name"]))
-                      else None)
-                    self.jobs[index] = RunJob(index, self.draft.batch_id, proxy,
-                                              account=account)
-                self.draft.locked = True
-                self._set_editing(False)
-            if any(index not in self.jobs for index in indices):
-                raise ToolError("Máy này chưa được nối vào mẻ đang thử q1")
+            mode = self._batch_flow_mode()
+            missing = [index for index in indices if index not in self.jobs]
+            ready, issue = self._ready_new_jobs() if missing else ({}, "")
+            if any(index not in ready for index in missing):
+                raise ToolError(issue or "Máy mới chưa đủ dữ liệu để Chạy")
             for index in indices:
                 if index in self._edited_locked_rows:
                     self._sync_edited_locked_row(index)
+            for index in missing:
+                self.jobs[index] = ready[index]
+            if missing:
+                self.draft.locked = True
+                self._set_editing(False)
             jobs = [self.jobs[index] for index in indices]
+            if not jobs:
+                raise ToolError("Chưa có máy đủ dữ liệu để Chạy")
         except (ToolError, ValueError) as exc:
             messagebox.showerror("Dữ liệu chưa hợp lệ", str(exc))
             return
         self.running = True
         self.run_group_size = self.settings.start_group_size
         self.run_hide_profile_creation = self.settings.hide_profile_creation
-        existing = self.registry.get(jobs[0].batch_id, jobs[0].index)
-        self.run_flow_mode = (existing.get("flow_mode", self.settings.account_flow_mode)
-                              if existing else self.settings.account_flow_mode)
+        self.run_flow_mode = mode
         self.cancel.clear()
         for index in indices:
             self.phone_stop_after_step.setdefault(index, threading.Event()).clear()
@@ -2532,6 +3131,21 @@ class Window:
     def _poll(self) -> None:
         try:
             while True:
+                generation, phones, error = getattr(self, "morelogin_events", queue.Queue()).get_nowait()
+                if generation != self.morelogin_generation or not self.settings.morelogin_enabled:
+                    continue
+                if error:
+                    self.morelogin_phones = []
+                    self.morelogin_status.configure(text=f"MoreLogin · {error}")
+                else:
+                    self.morelogin_phones = phones
+                    labels = ", ".join(p.name or "(chưa đặt tên)" for p in phones[:12])
+                    suffix = f" · {labels}" if labels else " · chưa có Cloud Phone"
+                    self.morelogin_status.configure(text=f"MoreLogin đã kết nối · {len(phones)} máy{suffix}")
+        except queue.Empty:
+            pass
+        try:
+            while True:
                 self._apply_spare_assignment(*self.proxy_events.get_nowait())
         except queue.Empty:
             pass
@@ -2582,11 +3196,24 @@ class Window:
                         text=message,
                         text_color=RED if state == "error" else MUTED,
                     )
+                    if getattr(getattr(self, 'settings', None), 'morelogin_enabled', False):
+                        self._refresh_morelogin()
                     pending = sorted(getattr(self, "_pending_retries", set()))
                     if pending:
                         self._pending_retries.clear()
                         self._launch(pending, manual_override=True)
                 else:
+                    if state == 'morelogin_manual_ready':
+                        if index in self.morelogin_resume_after_stop and not self.cancel.is_set():
+                            self._start_morelogin_manual(index)
+                        continue
+                    if state in {'morelogin_menu_ready', 'morelogin_resume_ready'}:
+                        self.status[index] = (message, 'morelogin_running_wait')
+                        if state == 'morelogin_resume_ready':
+                            self._start_post_menu(index, resume_current=True)
+                        else:
+                            self._start_post_menu(index)
+                        continue
                     if name:
                         self.values[index]["profile_name"].set(name)
                     session = self.post_menu_sessions.get(index)
@@ -2605,7 +3232,12 @@ class Window:
                             f"Máy {index + 1} đang nối lại từ điểm dừng",
                             "resume_queued")
                         self._schedule_refresh()
-                        self._start_post_menu(index)
+                        if (getattr(getattr(self, 'settings', None), 'morelogin_enabled', False) and
+                                index in getattr(self, 'morelogin_create_states', {})):
+                            self.post_menu_resume_after_stop.discard(index)
+                            self._continue_profile(index)
+                        else:
+                            self._start_post_menu(index)
                         continue
                     if state in {"post_paused", "post_done"}:
                         self.post_menu_resume_after_stop.discard(index)
@@ -2617,11 +3249,19 @@ class Window:
                         state = ("resume_queued" if index in self.post_menu_resume_after_stop
                                  else "stop_requested")
                     self.status[index] = (message, state)
+                    if (state == 'post_paused' and session is not None and
+                            OTP_RECOVERY_OFFER in session.last_error and
+                            not self.cancel.is_set()):
+                        if self._read_browser_otp(index):
+                            self._start_post_menu(index)
+                            continue
                     if self.selected == index:
                         self._refresh_selected_progress()
                     self._schedule_refresh()
                     if state == "web_connected":
                         self._start_post_menu(index, web_connected=True)
+                    elif state == 'live_resume_ready':
+                        self._start_post_menu(index, resume_current=True)
                     elif state == "web_ready":
                         self._start_post_menu(index)
                     elif state == "done":
@@ -2642,8 +3282,11 @@ class Window:
             pass
         if getattr(self, "_draining_workers", []) and not self._previous_work_busy():
             self._draining_workers = []
+            self._close_retired_morelogin_bridges()
             self.run_note.configure(text="Tác vụ cũ đã dừng · sẵn sàng chạy mẻ mới", text_color=MUTED)
             self._refresh_devices()
+        self._sync_two_fa_secrets()
+        self._refresh_two_fa_detail()
         self.root.after(150, self._poll)
 
     def run(self) -> None:

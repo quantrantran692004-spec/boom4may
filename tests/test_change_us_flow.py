@@ -10,7 +10,7 @@ from amazon_android.change_us_flow import (_ICON, _account_icon_from_image,
                                             _after_back,
                                             _google_sheet, _passkey_page,
                                             _post_done_person, _StepBlocked,
-                                            build_change_us_steps)
+                                            build_change_us_steps, resume_change_us_index)
 from amazon_android.cloud import CloudPhone
 from amazon_android.core import ToolError
 from amazon_android.post_menu import (AttemptDeadline, PostMenuSession,
@@ -49,6 +49,58 @@ class ChangeUsFlowTests(unittest.TestCase):
         self.assertGreater(pause.call_args.args[1], 3.5)
         self.assertIsNotNone(self.state.early_us_menu_until)
 
+    def test_resume_detects_manually_selected_country_and_name_form(self):
+        selected = [node('Country/Region and Language'),
+                    node('Country/Region:', '[10,100][300,130]'),
+                    node('United States', '[10,140][300,170]'),
+                    node('Language', '[10,200][300,230]'), node('Done')]
+        form = [node('Create account'), node('First and last name'),
+                node(self.job.account.phone)]
+        with patch('amazon_android.change_us_flow._read', side_effect=[selected, form]):
+            country = resume_change_us_index(self.phone, self.steps, 3, self.outer,
+                                             self.stop, self.state, self.job)
+            name = resume_change_us_index(self.phone, self.steps, 9, self.outer,
+                                          self.stop, self.state, self.job)
+        self.assertTrue(self.steps[country].name.startswith('b7 '))
+        self.assertTrue(self.steps[name].name.startswith('b13 '))
+        self.assertTrue(self.state.early_us_selected_sent)
+        self.assertTrue(self.state.early_us_proceed_sent)
+
+    def test_resume_detects_manually_completed_account_and_passkey_screen(self):
+        nodes = [node('Account created'), node('Create a passkey')]
+        with patch('amazon_android.change_us_flow._raw_nodes', return_value=nodes):
+            target = resume_change_us_index(self.phone, self.steps, 14, self.outer,
+                                            self.stop, self.state, self.job)
+        self.assertTrue(self.steps[target].name.startswith('b17 '))
+        self.assertTrue(self.state.early_us_create_sent)
+
+    def test_resume_from_preparation_detects_manually_opened_google_sheet(self):
+        nodes = [node('Google'), node('Sign in to create passkeys'), node('Cancel')]
+        with patch('amazon_android.change_us_flow._read', side_effect=ToolError('Google overlay')), \
+             patch('amazon_android.change_us_flow._raw_nodes', return_value=nodes):
+            target = resume_change_us_index(self.phone, self.steps, 0, self.outer,
+                                            self.stop, self.state, self.job)
+        self.assertTrue(self.steps[target].name.startswith('b16 '))
+
+    def test_resume_reopens_country_list_and_clears_stale_selection_markers(self):
+        self.state.early_us_selected_sent = True
+        self.state.early_us_done_sent = True
+        nodes = [node('Countries/regions available in English'), node('Canada'),
+                 node('United States', '[10,200][300,230]')]
+        with patch('amazon_android.change_us_flow._read', return_value=nodes):
+            target = resume_change_us_index(self.phone, self.steps, 9, self.outer,
+                                            self.stop, self.state, self.job)
+        self.assertTrue(self.steps[target].name.startswith('b6 '))
+        self.assertFalse(self.state.early_us_selected_sent)
+        self.assertFalse(self.state.early_us_done_sent)
+
+    def test_resume_does_not_adopt_another_phone_number(self):
+        form = [node('Create account'), node('First and last name'), node('2025550999')]
+        with patch('amazon_android.change_us_flow._read', return_value=form):
+            with self.assertRaisesRegex(ToolError, 'SĐT'):
+                resume_change_us_index(self.phone, self.steps, 9, self.outer,
+                                       self.stop, self.state, self.job)
+
     def test_b2_taps_person_position_without_reading_screen(self):
         for serial, size, expected in (
                 ('127.0.0.1:5001', (1080, 2388), ('405', '2209')),
@@ -60,7 +112,8 @@ class ChangeUsFlowTests(unittest.TestCase):
                  patch('amazon_android.change_us_flow._foreground') as foreground, \
                  patch('amazon_android.change_us_flow.cloud_adb') as adb:
                 phone = CloudPhone(serial)
-                build_change_us_steps(phone, RegistrationState())[1].action(
+                state = RegistrationState()
+                build_change_us_steps(phone, state)[1].action(
                     None, self.outer, self.stop)
                 self.assertEqual(adb.call_args.args[:3],
                                  (phone, 'shell', 'input'))
@@ -69,6 +122,7 @@ class ChangeUsFlowTests(unittest.TestCase):
                 observe.assert_not_called()
                 image.assert_not_called()
                 foreground.assert_not_called()
+                self.assertIsNotNone(state.early_us_initial_person_tapped_at)
 
     def test_b2_stopped_phone_does_not_tap(self):
         self.stop.set()
@@ -87,6 +141,7 @@ class ChangeUsFlowTests(unittest.TestCase):
                    return_value=(1080, 2388)), \
              patch('amazon_android.change_us_flow.cloud_adb') as adb, \
              patch('amazon_android.change_us_flow._observe') as observe, \
+             patch('amazon_android.change_us_flow._pause'), \
              patch('amazon_android.change_us_flow._wait_target',
                    side_effect=_StepBlocked('b3 paused')):
             session.run(self.job, self.steps,
@@ -96,6 +151,54 @@ class ChangeUsFlowTests(unittest.TestCase):
         self.assertEqual(adb.call_count, 1)
         observe.assert_not_called()
         self.assertTrue(any('Đã xong b2' in event[1] for event in events))
+
+    def test_b3_waits_ten_seconds_from_person_tap_before_finding_en(self):
+        self.state.early_us_initial_person_tapped_at = 100.0
+        clock = [103.0]
+        en = node('EN')
+        deadline = AttemptDeadline(10)
+
+        def pause(_stop, seconds):
+            self.assertEqual(seconds, 7.0)
+            clock[0] += seconds
+
+        def find(*_args, **_kwargs):
+            self.assertEqual(clock[0], 110.0)
+            return en, [en], deadline
+
+        with patch('amazon_android.change_us_flow.time.monotonic',
+                   side_effect=lambda: clock[0]), \
+             patch('amazon_android.change_us_flow._pause', side_effect=pause) as wait, \
+             patch('amazon_android.change_us_flow._wait_target', side_effect=find), \
+             patch('amazon_android.change_us_flow._foreground'), \
+             patch('amazon_android.change_us_flow._tap_for_transition') as tap:
+            self.steps[2].action(self.job, self.outer, self.stop)
+        wait.assert_called_once()
+        tap.assert_called_once_with(self.phone, en, deadline)
+
+    def test_b3_resume_uses_remaining_wait_without_tapping_person_again(self):
+        self.state.early_us_initial_person_tapped_at = 100.0
+        clock = [107.0]
+        en = node('EN')
+        deadline = AttemptDeadline(10)
+
+        def pause(_stop, seconds):
+            self.assertEqual(seconds, 3.0)
+            clock[0] += seconds
+
+        with patch('amazon_android.change_us_flow.time.monotonic',
+                   side_effect=lambda: clock[0]), \
+             patch('amazon_android.change_us_flow._pause', side_effect=pause) as wait, \
+             patch('amazon_android.change_us_flow._wait_target',
+                   return_value=(en, [en], deadline)) as find, \
+             patch('amazon_android.change_us_flow.cloud_adb') as adb, \
+             patch('amazon_android.change_us_flow._foreground'), \
+             patch('amazon_android.change_us_flow._tap_for_transition') as tap:
+            self.steps[2].action(self.job, self.outer, self.stop)
+        wait.assert_called_once()
+        find.assert_called_once()
+        adb.assert_not_called()
+        tap.assert_called_once()
 
     def test_person_icon_template_matches_only_live_bottom_bar(self):
         icon = Image.open(_ICON).convert('RGB')
@@ -219,6 +322,24 @@ class ChangeUsFlowTests(unittest.TestCase):
             self.steps[8].action(self.job, self.outer, self.stop)
         focus.assert_called_once()
         self.assertEqual(typed.call_args.args[2], self.job.account.phone)
+
+    def test_b13_uses_name_input_without_requiring_exact_ocr_readback(self):
+        field = node('Example', **{'class': 'android.widget.EditText', 'vision': 'true'})
+        button = node('Continue')
+        nodes = [field, button]
+        with patch('amazon_android.change_us_flow._wait_target', return_value=(
+                field, nodes, AttemptDeadline(10))), \
+             patch('amazon_android.change_us_flow._check_summary'), \
+             patch('amazon_android.change_us_flow._type_name_field', return_value=nodes) as typed, \
+             patch('amazon_android.change_us_flow._field', return_value=field), \
+             patch('amazon_android.change_us_flow._form_action', return_value=button), \
+             patch('amazon_android.change_us_flow._foreground'), \
+             patch('amazon_android.change_us_flow._tap_for_transition') as tap:
+            self.steps[12].action(self.job, self.outer, self.stop)
+        self.assertEqual(typed.call_args.args[1], self.job.account.full_name)
+        self.assertIs(typed.call_args.kwargs['state'], self.state)
+        self.assertTrue(self.state.early_us_name_continue_sent)
+        tap.assert_called_once()
 
     def test_b14_fetches_otp_from_this_row_and_b15_never_repeats_create(self):
         field = node('', **{'class': 'android.widget.EditText'})

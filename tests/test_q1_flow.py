@@ -32,18 +32,19 @@ class Q1FlowTests(unittest.TestCase):
         form = [node("Create account"), node("First and last name"),
                 node("", kind="android.widget.EditText"), node("Continue")]
         with patch("amazon_android.account_flow._registration_nodes",
-                   return_value=[node("Looks like you are new to Amazon"),
-                                 node("Proceed to create an account")]) as read, \
+                   side_effect=[[node("Looks like you are new to Amazon"),
+                                 node("Proceed to create an account")], form]) as read, \
+             patch("amazon_android.account_flow._keyboard_visible", return_value=False), \
              patch("amazon_android.account_flow._wait_screen",
                    side_effect=[form, [node("Verify with WhatsApp")]]) as wait, \
              patch("amazon_android.account_flow._check_summary"), \
-             patch("amazon_android.account_flow._type_field", return_value=form) as typing, \
+             patch("amazon_android.account_flow._type_name_field", return_value=form) as typing, \
              patch("amazon_android.account_flow._form_action",
                    return_value=node("Continue")), \
              patch("amazon_android.account_flow._tap_for_transition"):
             b8(self.job, self.deadline, self.stop)
             b9(self.job, self.deadline, self.stop)
-        read.assert_called_once()
+        self.assertEqual(read.call_count, 2)
         self.assertEqual(typing.call_args.kwargs["nodes"], form)
         self.assertEqual(wait.call_count, 2)
 
@@ -56,15 +57,16 @@ class Q1FlowTests(unittest.TestCase):
         b9 = next(step.action for step in build_common_steps(self.phone, lambda _: None)
                   if step.name.startswith("b9"))
         with patch("amazon_android.account_flow._read_nodes",
-                   side_effect=[form + [action, duplicate], form + [action]]), \
+                   side_effect=[form + [action, duplicate],
+                                form[:-1] + [dict(field, text="Example", vision="true"), action]]), \
              patch("amazon_android.account_flow._check_summary") as check, \
              patch("amazon_android.account_flow._wait_screen"), \
-             patch("amazon_android.account_flow.cloud_adb",
-                   return_value=SimpleNamespace(stdout="mInputShown=true")) as adb, \
+             patch("amazon_android.account_flow._keyboard_visible", return_value=True), \
+             patch("amazon_android.account_flow.cloud_adb") as adb, \
              patch("amazon_android.account_flow._tap") as tap:
             b9(self.job, self.deadline, self.stop)
         self.assertEqual(adb.call_args.args[1:], ("shell", "input", "keyevent", "KEYCODE_BACK"))
-        self.assertEqual(check.call_count, 2)
+        self.assertEqual(check.call_count, 1)
         self.assertEqual(tap.call_count, 1)
         self.assertIs(tap.call_args.args[1], action)
 
@@ -252,7 +254,7 @@ class Q1FlowTests(unittest.TestCase):
         with self.assertRaises(ToolError):
             _button([action, another_action], "Continue", below=field)
 
-    def test_b9_waits_for_name_readback_before_tapping_continue(self):
+    def test_b9_continues_after_successful_name_input_without_exact_readback(self):
         action = node("Continue", bounds="[35,470][345,520]")
         heading = [node("Create account"), node("First and last name"), action]
         field = dict(node("", kind="android.widget.EditText",
@@ -265,6 +267,7 @@ class Q1FlowTests(unittest.TestCase):
         b9 = next(step.action for step in build_common_steps(self.phone, lambda _: None)
                   if step.name.startswith("b9"))
         with patch("amazon_android.account_flow._read_nodes", side_effect=snapshots), \
+             patch("amazon_android.account_flow._keyboard_visible", return_value=False), \
              patch("amazon_android.account_flow._check_summary"), \
              patch("amazon_android.account_flow._wait_screen"), \
              patch("amazon_android.account_flow._tap") as tap, \
@@ -272,6 +275,89 @@ class Q1FlowTests(unittest.TestCase):
             b9(self.job, self.deadline, self.stop)
         typed.assert_called_once()
         self.assertEqual([call.args[1] for call in tap.call_args_list], [field, action])
+
+    def test_b9_types_name_immediately_then_checks_keyboard_before_continue(self):
+        field = dict(node('', kind='android.widget.EditText', bounds='[32,141][381,194]'),
+                     vision='true', focused='false')
+        action = node('Continue', bounds='[33,402][380,449]')
+        form = [node('Create account'), node('First and last name'), field, action]
+        b9 = next(step.action for step in build_common_steps(self.phone, lambda _: None)
+                  if step.name.startswith('b9'))
+        with patch('amazon_android.account_flow._registration_nodes', return_value=form), \
+             patch('amazon_android.account_flow._check_summary'), \
+             patch('amazon_android.account_flow._wait_screen'), \
+             patch('amazon_android.account_flow._tap') as tap, \
+             patch('amazon_android.account_flow._keyboard_visible', return_value=False), \
+             patch('amazon_android.account_flow.type_characters') as typed:
+            b9(self.job, self.deadline, self.stop)
+        self.assertEqual([call.args[1] for call in tap.call_args_list], [field, action])
+        self.assertEqual(typed.call_args.args[1], self.job.account.full_name)
+
+    def test_b9_uses_name_label_when_accessibility_and_ocr_omit_input(self):
+        label = node('First and last name', bounds='[35,120][186,140]')
+        action = node('Continue', bounds='[33,402][380,449]')
+        form = [node('Create account'), label, action]
+        b9 = next(step.action for step in build_common_steps(self.phone, lambda _: None)
+                  if step.name.startswith('b9'))
+        with patch('amazon_android.account_flow._registration_nodes', return_value=form), \
+             patch('amazon_android.account_flow._keyboard_visible', return_value=False), \
+             patch('amazon_android.account_flow._check_summary'), \
+             patch('amazon_android.account_flow._wait_screen'), \
+             patch('amazon_android.account_flow._tap') as tap, \
+             patch('amazon_android.account_flow._clear_name_input') as clear, \
+             patch('amazon_android.account_flow.type_characters') as typed:
+            b9(self.job, self.deadline, self.stop)
+        self.assertEqual(tap.call_args_list[0].args[1]['bounds'], '[35,150][186,170]')
+        self.assertIs(tap.call_args_list[1].args[1], action)
+        clear.assert_called_once()
+        self.assertEqual(typed.call_args.args[1], self.job.account.full_name)
+
+    def test_b9_hides_keyboard_uses_current_continue_and_retries_stalled_form(self):
+        field = dict(node('', kind='android.widget.EditText', bounds='[20,116][247,155]'),
+                     vision='true', focused='false')
+        stale = node('Continue', bounds='[20,460][247,500]')
+        current = node('Continue', bounds='[20,405][247,440]')
+        before = [node('Create account'), node('First and last name'), field, stale]
+        after = [node('Create account'), node('First and last name'), field, current]
+        session = PostMenuSession('batch', 0, 'q1')
+        step = next(step for step in build_common_steps(
+            self.phone, lambda _: None, registration=session.registration)
+            if step.name.startswith('b9'))
+        with patch('amazon_android.account_flow._registration_nodes',
+                   side_effect=[before, after, after, after]), \
+             patch('amazon_android.account_flow._check_summary'), \
+             patch('amazon_android.account_flow._keyboard_visible', side_effect=[True, False]), \
+             patch('amazon_android.account_flow.cloud_adb') as adb, \
+             patch('amazon_android.account_flow._wait_screen', side_effect=[
+                 _ScreenWaitExpired('Continue chưa chuyển màn'), [node('Verify with WhatsApp')]]) as wait, \
+             patch('amazon_android.account_flow._tap') as tap, \
+             patch('amazon_android.account_flow.type_characters') as typed, \
+             patch.object(self.stop, 'wait', return_value=False):
+            session.run(self.job, (step,), lambda *_: None, self.stop)
+        self.assertEqual(session.state, 'DONE')
+        typed.assert_called_once()
+        self.assertEqual(adb.call_args.args[1:], ('shell', 'input', 'keyevent', 'KEYCODE_BACK'))
+        self.assertEqual([call.args[1] for call in tap.call_args_list], [field, current, current])
+        self.assertTrue(all(call.kwargs['max_wait'] == 12 for call in wait.call_args_list))
+
+    def test_b9_hides_keyboard_detected_on_screen_when_ime_flag_is_missing(self):
+        field = dict(node('Example User', kind='android.widget.EditText',
+                          bounds='[20,116][247,155]'), focused='true')
+        action = node('Continue', bounds='[20,405][247,440]')
+        form = [node('Create account'), node('First and last name'), field, action]
+        obscured = form + [node('?123', bounds='[0,480][40,520]')]
+        b9 = next(step.action for step in build_common_steps(self.phone, lambda _: None)
+                  if step.name.startswith('b9'))
+        with patch('amazon_android.account_flow._registration_nodes', side_effect=[form, obscured, form]), \
+             patch('amazon_android.account_flow._check_summary'), \
+             patch('amazon_android.account_flow._keyboard_visible', return_value=False), \
+             patch('amazon_android.account_flow.cloud_adb') as adb, \
+             patch('amazon_android.account_flow._wait_screen'), \
+             patch('amazon_android.account_flow._tap') as tap, \
+             patch.object(self.stop, 'wait', return_value=False):
+            b9(self.job, self.deadline, self.stop)
+        self.assertEqual(adb.call_args.args[1:], ('shell', 'input', 'keyevent', 'KEYCODE_BACK'))
+        tap.assert_called_once_with(self.phone, action, self.deadline)
 
     def test_b9_resolves_two_xml_labels_to_one_clickable_parent(self):
         xml = f'''<hierarchy>
@@ -474,6 +560,22 @@ class Q1FlowTests(unittest.TestCase):
         self.assertTrue(120 < int(y1) < int(y2) < 720)
         self.assertLess(int(y2) - int(y1), 200)
         self.assertEqual(duration, "650")
+
+    def test_b6_reverses_when_formatted_country_rows_are_missing_but_screen_stalls(self):
+        from amazon_android.post_menu import RegistrationState
+        heading = node('Country/region code')
+        other = node('Zambia')  # A WebView may omit the +260 part.
+        target = node('United States +1')
+        with patch('amazon_android.account_flow._read_nodes',
+                   side_effect=[[heading, other], [target]]), \
+             patch('amazon_android.account_flow._scroll_up') as scroll, \
+             patch.object(self.stop, 'wait', return_value=False):
+            self.assertIs(_find_scrolling(self.phone, 'United States +1',
+                self.deadline, self.stop, country_list=True, nodes=[heading, other],
+                country_state=RegistrationState(morelogin_country_fallback=True)), target)
+        self.assertTrue(scroll.call_args_list[0].kwargs['fling'])
+        self.assertTrue(scroll.call_args_list[1].kwargs['reverse'])
+        self.assertTrue(scroll.call_args_list[1].kwargs['force_adb'])
 
     def test_b6a_reverse_adb_distance_is_three_times_b6b(self):
         region = dict(node("", bounds="[40,120][340,720]"), scrollable="true")

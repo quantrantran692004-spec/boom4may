@@ -211,7 +211,44 @@ class ProfilesNavigationTests(unittest.TestCase):
             self.assertTrue(close_prior_profile_form())
         invoke.assert_called_once_with(window, "Cancel")
 
-    def test_passed_proxy_outside_us_or_without_country_never_creates(self):
+    def test_passed_proxy_us_or_singapore_creates_and_only_us_supplies_postal_prefix(self):
+        for country, expected_prefix in (("Singapore (SG)", None),
+                                         ("singapore", None), ("SG", None),
+                                         ("United States (US)", "3654")):
+            with self.subTest(country=country):
+                calls = []
+                window = object()
+                form_open = False
+
+                def descendants(_window):
+                    if not form_open:
+                        return [control("New Profile", "Button")]
+                    return [control("Create", "Button"), control("Single Create", "RadioButton"),
+                            control("Profile Name", "Edit"), control("ip/Host", "Edit"),
+                            control("Test Passed", "Text"), control("Country", "Text"),
+                            control(country, "Text"), control("City", "Text"),
+                            control("36547", "Text"), control("Timezone", "Text")]
+
+                def invoke(_window, name):
+                    nonlocal form_open
+                    calls.append(name)
+                    if name == "New Profile":
+                        form_open = True
+
+                with patch("amazon_android.swarmote_desktop._main_window", return_value=window), \
+                     patch("amazon_android.swarmote_desktop._descendants", side_effect=descendants), \
+                     patch("amazon_android.swarmote_desktop._open_profiles"), \
+                     patch("amazon_android.swarmote_desktop._activate_manager"), \
+                     patch("amazon_android.swarmote_desktop._invoke", side_effect=invoke), \
+                     patch("amazon_android.swarmote_desktop._wait_for"), \
+                     patch("amazon_android.swarmote_desktop._select_radio"), \
+                     patch("amazon_android.swarmote_desktop._set_value"):
+                    result = _create_profile_form("q4", ProxyConfig("socks5", "proxy.example", 1001))
+                self.assertTrue(result["created"])
+                self.assertEqual(result["address_search_prefix"], expected_prefix)
+                self.assertEqual(calls, ["New Profile", "Test Proxy", "Create"])
+
+    def test_passed_proxy_outside_us_singapore_or_without_country_never_creates(self):
         for country in ("Canada (CA)", None):
             with self.subTest(country=country):
                 calls = []

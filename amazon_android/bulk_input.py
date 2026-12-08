@@ -75,6 +75,7 @@ class BulkRecord:
     proxy: ProxyConfig | None = field(default=None, repr=False)
     otp_url: str = field(default="", repr=False)
     card: str = field(default="", repr=False)
+    two_fa: str = field(default="", repr=False)
 
 
 def parse_records(text: str, *, three_columns_only: bool = False,
@@ -101,12 +102,14 @@ def parse_records(text: str, *, three_columns_only: bool = False,
             raise ToolError(f"Bảng dòng {index}: cần ít nhất 4 cột SĐT | Mật khẩu | Tên | URL OTP")
         otp_url = ""
         card = ""
+        two_fa = ""
         if account_table:
             profile = f"q{index}"
             phone, password, name = cells[:3]
             url_cells = []
             urls = []
-            for cell in cells[3:]:
+            url_indices = []
+            for cell_index, cell in enumerate(cells[3:], 3):
                 if not cell:
                     continue
                 try:
@@ -116,11 +119,14 @@ def parse_records(text: str, *, three_columns_only: bool = False,
                 url_cells.append(cleaned)
                 try:
                     urls.append(validate_otp_url(cleaned))
+                    url_indices.append(cell_index)
                 except ToolError:
                     pass
             if len(urls) != 1:
                 raise ToolError(f"Bảng dòng {index}: cần đúng 1 URL OTP trong hàng")
             otp_url = urls[0]
+            if url_indices[0] + 1 < len(cells):
+                two_fa = cells[url_indices[0] + 1].strip()
             other = [cell for cell in url_cells if cell not in urls]
             if other:
                 # Card is optional reference data. An unrelated export column
@@ -156,7 +162,7 @@ def parse_records(text: str, *, three_columns_only: bool = False,
                      if not account_table and len(cells) == 5 and cells[4] else None)
         except ToolError as exc:
             raise ToolError(f"Bảng dòng {index}: {exc}") from exc
-        result.append(BulkRecord(profile, phone, name, password, proxy, otp_url, card))
+        result.append(BulkRecord(profile, phone, name, password, proxy, otp_url, card, two_fa))
     if len({item.profile_name.casefold() for item in result}) != len(result):
         raise ToolError("Bảng có tên Profile trùng nhau")
     tokens = [otp_token(item.otp_url) for item in result if item.otp_url]
@@ -169,7 +175,7 @@ def parse_bulk_payload(text: str) -> tuple[list[ProxyConfig], list[BulkRecord]]:
     """Keep valid proxy/account rows from either paste box; discard surplus text."""
     proxies: list[ProxyConfig] = []
     accounts: list[BulkRecord] = []
-    seen_tokens: set[str] = set()
+    seen_tokens: set[tuple[str, str]] = set()
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
@@ -187,6 +193,22 @@ def parse_bulk_payload(text: str) -> tuple[list[ProxyConfig], list[BulkRecord]]:
                 seen_tokens.add(token)
                 accounts.append(replace(record, profile_name=f"q{len(accounts) + 1}"))
             continue
+        found = extract_valid_proxies(line)
+        if len(proxies) + len(found) > MAX_PROXY_CANDIDATES:
+            raise ToolError("Danh sách có hơn 100 proxy hợp lệ; dữ liệu chưa được gán")
+        proxies.extend(found)
+    if not proxies and not accounts:
+        raise ToolError("Clipboard không có proxy hoặc hàng Amazon hợp lệ")
+    return proxies, accounts
+
+
+def extract_valid_proxies(text: str) -> list[ProxyConfig]:
+    """Keep valid proxies in paste order, ignoring blank and unrelated lines."""
+    proxies: list[ProxyConfig] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
         try:
             found = parse_column("proxy", line)
         except ToolError:
@@ -199,9 +221,7 @@ def parse_bulk_payload(text: str) -> tuple[list[ProxyConfig], list[BulkRecord]]:
         if len(proxies) + len(found) > MAX_PROXY_CANDIDATES:
             raise ToolError("Danh sách có hơn 100 proxy hợp lệ; dữ liệu chưa được gán")
         proxies.extend(found)
-    if not proxies and not accounts:
-        raise ToolError("Clipboard không có proxy hoặc hàng Amazon hợp lệ")
-    return proxies, accounts
+    return proxies
 
 
 def lines(text: str, label: str) -> list[str]:

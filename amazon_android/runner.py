@@ -11,17 +11,17 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Callable, Mapping
 
-from .cloud import CloudPhone, open_amazon
+from .cloud import CloudPhone, amazon_is_foreground, open_amazon
 from .core import ToolError
 from .home_menu import open_home_menu
 from .profile_registry import ProfileRegistry
-from .settings import WEB_FLOW_MODES
+from .settings import CHANGE_US_FROM_START, WEB_FLOW_MODES
 from .swarmote_desktop import (
     ProfileCreateNotSubmitted, ProfileManagerWindowError, ProfileNotFound,
     ProxyTestFailed, ProfileStartNotSubmitted,
     ProxyConfig, close_prior_profile_form, create_profile, install_amazon,
     ensure_manager_ready,
-    open_adb_shell, profile_status, show_apps, collapse_apps_panel,
+    open_adb_shell, profile_status, show_apps, collapse_apps_panel, collapse_terminal_panel,
     start_profile, visible_profile_names,
 )
 
@@ -34,6 +34,7 @@ class AccountData:
     otp_url: str = field(repr=False)
     card: str = field(default="", repr=False)
     browser_otp: str = field(default="", repr=False)
+    two_fa: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,44 @@ _profile_creation_lock = threading.RLock()
 def _phone_preparation_lock(job):
     with _preparation_guard:
         return _preparation_locks.setdefault((job.batch_id, job.index), threading.RLock())
+
+
+def _manual_amazon_screen(phone, stop, flow_mode='create'):
+    """Read a manually advanced Amazon screen before replaying preparation."""
+    if not amazon_is_foreground(phone):
+        if flow_mode == CHANGE_US_FROM_START:
+            from .change_us_flow import _google_sheet, _raw_nodes
+            from .post_menu import AttemptDeadline
+            try:
+                if _google_sheet(_raw_nodes(phone, AttemptDeadline(18), stop)):
+                    return True
+            except ToolError:
+                if stop.is_set():
+                    raise
+        return False
+    from .account_flow import _read_nodes, _text, _visible, screen
+    from .marketplace_flow import _read_text_region
+    from .post_menu import AttemptDeadline
+    deadline = AttemptDeadline(18)
+    try:
+        nodes = _read_nodes(phone, deadline, stop, max_attempts=1)
+        kind = screen(nodes)
+        if kind == 'MENU':
+            return False
+        if kind in {'IDENTIFIER', 'COUNTRY', 'NEW_ACCOUNT', 'CREATE_FORM',
+                    'WHATSAPP', 'SMS', 'MARKET_SETTINGS', 'MARKET_COUNTRIES', 'ACCOUNT'}:
+            return True
+        nodes = _read_text_region(phone, deadline, stop, (.05, .95))
+        labels = {_text(node).rstrip(':') for node in nodes if _visible(node)}
+        if (labels & {'your addresses', 'add a new address', 'enter an address manually',
+                      'street address', 'address line 1', 'reload balance',
+                      'add a credit or debit card', 'use this address'} or
+                {'card number', 'expiration date', 'name on card'} <= labels):
+            return True
+    except ToolError:
+        if stop.is_set():
+            raise
+    raise ToolError('Chưa nhận diện được màn Amazon hiện tại; giữ nguyên màn để kiểm tra')
 
 
 def retry_preparation(job, registry, emit, stop, menu_ready=None, stop_after_step=None,
@@ -107,6 +146,39 @@ def retry_preparation(job, registry, emit, stop, menu_ready=None, stop_after_ste
         if flow_mode in WEB_FLOW_MODES:
             return _wait_for_web_profile(job, item["name"], item["device_id"],
                                          registry, emit, stop, stop_after_step)
+        if start_if_offline:
+            # A person may already have advanced Amazon while preparation was
+            # paused. Attach first; do not reopen the app or return to Browse.
+            try:
+                shell = open_adb_shell(item['name'], item['device_id'], stop=stop)
+            except ToolError:
+                if (stop.is_set() or item['stage'] == 'MENU_OPEN' or
+                        (stop_after_step is not None and stop_after_step.is_set())):
+                    raise
+                shell = None  # Installation may be needed before ADB is ready.
+            if stop.is_set() or (stop_after_step is not None and stop_after_step.is_set()):
+                emit(job.index, 'Đã dừng sau khi nối lại ADB', 'stopped', item['name'])
+                return
+            advanced = shell is not None and _manual_amazon_screen(
+                CloudPhone(shell['serial']), stop, flow_mode)
+            if stop.is_set() or (stop_after_step is not None and stop_after_step.is_set()):
+                emit(job.index, 'Đã dừng sau khi đọc màn Amazon', 'stopped', item['name'])
+                return
+            if advanced:
+                if item['stage'] != 'MENU_OPEN':
+                    registry.mark(job.batch_id, job.index, 'READY', stage='APP_INSTALLED')
+                if menu_ready is not None:
+                    menu_ready(job.index, item['name'], item['device_id'], shell['serial'])
+                collapse_terminal_panel(item['name'], item['device_id'], stop=stop)
+                emit(job.index, 'Đã nối máy · đọc màn Amazon hiện tại để Tiếp tục',
+                     'live_resume_ready', item['name'])
+                return
+            if shell is not None and item['stage'] == 'MENU_OPEN':
+                if menu_ready is not None:
+                    menu_ready(job.index, item['name'], item['device_id'], shell['serial'])
+                collapse_terminal_panel(item['name'], item['device_id'], stop=stop)
+                emit(job.index, 'Đã nối lại máy · tiếp tục từ menu Amazon', 'done', item['name'])
+                return
         if item["stage"] == "MENU_OPEN":
             shell = open_adb_shell(item["name"], item["device_id"], stop=stop)
             if stop.is_set() or (stop_after_step is not None and stop_after_step.is_set()):
@@ -114,6 +186,7 @@ def retry_preparation(job, registry, emit, stop, menu_ready=None, stop_after_ste
                 return
             if menu_ready is not None:
                 menu_ready(job.index, item["name"], item["device_id"], shell["serial"])
+            collapse_terminal_panel(item["name"], item["device_id"], stop=stop)
             emit(job.index, "Đã nối lại máy · tiếp tục từ menu Amazon", "done", item["name"])
             return
         return _prepare_phone(job, item["name"], item["device_id"], registry,
@@ -618,6 +691,7 @@ def run_batch(jobs: list[RunJob], registry: ProfileRegistry,
                             stop_job(job, name, "sau khi nối lại ADB")
                             continue
                         menu_ready(job.index, name, device_id, shell["serial"])
+                        collapse_terminal_panel(name, device_id, stop=stop)
                     message = (f"Đã mở menu ba gạch · {name}" if job.account is not None
                                else f"Đã mở menu ba gạch · {name}; chưa có dữ liệu Amazon")
                     emit(job.index, message, "done", name)

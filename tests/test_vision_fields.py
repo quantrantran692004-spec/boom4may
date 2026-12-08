@@ -98,7 +98,7 @@ class VisionFieldTests(unittest.TestCase):
         self.assertEqual(_single_input_border({
             (23, 229, 358, 282), (26, 229, 362, 282),
             (23, 229, 362, 282),
-        }), (23, 229, 362, 282))
+        }), (26, 229, 358, 282))
         self.assertIsNone(_single_input_border({
             (23, 229, 362, 282), (23, 330, 362, 382),
         }))
@@ -116,6 +116,18 @@ class VisionFieldTests(unittest.TestCase):
         self.assertIsNotNone(field)
         self.assertLessEqual(abs(field[0] - 26), 2)
         self.assertLessEqual(abs(field[2] - 303), 2)
+
+    def test_focused_field_inside_outer_card_does_not_include_card_borders(self):
+        image = Image.new('RGB', (413, 477), 'white')
+        draw = ImageDraw.Draw(image)
+        draw.rounded_rectangle((14, 47, 399, 459), radius=6, outline='#bbbbbb')
+        draw.rounded_rectangle((28, 141, 385, 193), radius=12, outline='#888888', width=2)
+        draw.rounded_rectangle((32, 145, 381, 189), radius=10, outline='#007eb9')
+        items = [detection('First and last name', (35, 120, 186, 140)),
+                 detection('Continue', (170, 414, 243, 434), 1)]
+        fields = [n for n in self._nodes(image, items) if n['class'] == 'android.widget.EditText']
+        self.assertEqual(len(fields), 1)
+        self.assertEqual(fields[0]['text'], '')
 
     def test_yellow_band_is_not_an_input_and_does_not_trigger_proportional_guess(self):
         image, _, label, items = self._form(value="")

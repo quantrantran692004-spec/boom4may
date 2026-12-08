@@ -89,19 +89,28 @@ class ProfileRegistry:
             existing = self.data["items"].get(key)
             if existing:
                 return dict(existing)
-            name = f"q{slot + 1}"
-            try:
-                lookup(name)
-            except ProfileNotFound:
-                item = {"name": name, "batch_id": batch_id,
-                        "slot": slot, "state": "READY", "stage": "RESERVED",
-                        "device_id": None}
-                if flow_mode is not None:
-                    item["flow_mode"] = flow_mode
-                self.data["items"][key] = item
-                self._save()
-                return dict(item)
+        name = f"q{slot + 1}"
+        # UI Automation can wait on Swarmote for seconds. Never hold the
+        # registry lock during that call: the Tk thread reads this registry
+        # while refreshing every row and would otherwise freeze with it.
+        try:
+            lookup(name)
+        except ProfileNotFound:
+            pass
+        else:
             raise ToolError(f"{name} đã tồn tại trong Swarmote; không thể tạo trùng cho Máy {slot + 1}")
+        with self._lock:
+            existing = self.data["items"].get(key)
+            if existing:
+                return dict(existing)
+            item = {"name": name, "batch_id": batch_id,
+                    "slot": slot, "state": "READY", "stage": "RESERVED",
+                    "device_id": None}
+            if flow_mode is not None:
+                item["flow_mode"] = flow_mode
+            self.data["items"][key] = item
+            self._save()
+            return dict(item)
 
     def mark(self, batch_id: str, slot: int, state: str,
              device_id: str | None = None, stage: str | None = None,

@@ -280,6 +280,56 @@ class WebAddressTests(unittest.TestCase):
         self.state.web_address_completed.update(range(14, 18))
         self.assertEqual(flow.resume_web_index(self.phone, self.ui.stop, self.state), 19)
 
+    def test_resume_adopts_manually_opened_web_address_screens(self):
+        for mode in ('reg_by_web', 'login_by_web'):
+            for page, number in (('location', 11), ('addresses', 12),
+                                 ('choose', 13), ('street', 14)):
+                with self.subTest(mode=mode, page=page):
+                    self.ui.page = page
+                    state = RegistrationState(flow_mode=mode)
+                    steps = flow.build_web_reg_steps(self.phone, state)
+                    target = flow.resume_web_index(self.phone, self.ui.stop, state, current=6)
+                    self.assertTrue(steps[target].name.startswith(f'b{number} '))
+                    self.assertTrue(state.web_create_sent)
+                    self.assertTrue(state.web_post_done)
+                    self.assertEqual(state.web_address_completed, set(range(10, number)))
+
+    def test_resume_adopts_manually_selected_web_address(self):
+        self.ui.page = 'form'
+        nodes = self.ui.screen() + [self.ui.node('98103', 30, 350)]
+        with patch('amazon_android.web_reg_flow._visual', return_value=nodes):
+            target = flow.resume_web_index(self.phone, self.ui.stop, self.state, current=12)
+        self.assertTrue(self.steps[target].name.startswith('b16 '))
+        self.assertEqual(self.state.web_address_completed, set(range(10, 16)))
+
+    def test_resume_recognizes_manually_saved_web_address(self):
+        nodes = [self.ui.node('https://www.amazon.com/', 10, 30),
+                 self.ui.node('Address saved', 20, 200)]
+        with patch('amazon_android.web_reg_flow._visual', return_value=nodes):
+            target = flow.resume_web_index(self.phone, self.ui.stop, self.state, current=16)
+        self.assertTrue(self.steps[target].name.startswith('b17 '))
+        self.assertEqual(self.state.web_address_completed, set(range(10, 18)))
+        self.steps[target].action(self.job, AttemptDeadline(90), self.ui.stop)
+
+    def test_resume_selected_address_scrolls_to_default_checkbox(self):
+        upper = [self.ui.node('https://www.amazon.com/', 10, 30),
+                 self.ui.node('Street address', 15, 150),
+                 self.ui.node('ZIP Code', 15, 250), self.ui.node('98103', 15, 290),
+                 self.ui.node('City', 230, 250)]
+        lower = [self.ui.node('https://www.amazon.com/', 10, 30),
+                 self.ui.node('Make this my default address', 60, 410)]
+        with patch('amazon_android.web_reg_flow._visual', return_value=upper):
+            target = flow.resume_web_index(self.phone, self.ui.stop, self.state, current=12)
+        self.assertTrue(self.steps[target].name.startswith('b16 '))
+        with patch('amazon_android.web_reg_flow._web_address_read', side_effect=[upper, lower]), \
+             patch('amazon_android.web_reg_flow._web_default_checked', return_value=False), \
+             patch('amazon_android.web_reg_flow._slow_drag') as drag, \
+             patch('amazon_android.web_reg_flow._tap') as tap:
+            self.steps[target].action(self.job, AttemptDeadline(90), self.ui.stop)
+        drag.assert_called_once()
+        tap.assert_called_once()
+        self.assertIn(16, self.state.web_address_completed)
+
     def test_manual_prefix_already_showing_suggestions_is_not_retyped(self):
         self.ui.page, self.ui.typed = "street", "465"
         self.state.web_address_completed.update(range(10, 15))

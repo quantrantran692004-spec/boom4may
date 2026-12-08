@@ -6,6 +6,7 @@ from unittest.mock import patch
 import customtkinter as ctk
 
 from amazon_android import desktop
+from amazon_android.settings import AppSettings
 from amazon_android.desktop_theme import StatusCell, state_style, status_title, startup_geometry
 from amazon_android.desktop_theme import ROW_SELECTED_BORDER, PROCESSING, PROGRESS_TEXT
 
@@ -30,6 +31,7 @@ class DesktopLayoutTests(unittest.TestCase):
 
         with patch.object(desktop.ctk, "CTk", HiddenRoot), \
              patch.object(desktop.ctk, "CTkToplevel", HiddenDialog), \
+             patch.object(desktop, "load_settings", return_value=AppSettings()), \
              patch.object(desktop, "save_settings") as saved:
             window = desktop.Window()
             try:
@@ -39,11 +41,16 @@ class DesktopLayoutTests(unittest.TestCase):
                             and item.cget("text") == "Tạo tài khoản · dừng trước b13"]
                 self.assertEqual(len(switches), 1)
                 switches[0].toggle()
+                two_fa = [item for item in controls if isinstance(item, ctk.CTkSwitch)
+                          and item.cget("text") == "2FA"]
+                self.assertEqual(len(two_fa), 1)
+                two_fa[0].toggle()
                 buttons = [item for item in controls if isinstance(item, ctk.CTkButton)
                            and item.cget("text") == "Lưu Settings"]
                 self.assertEqual(len(buttons), 1)
                 buttons[0].invoke()
                 self.assertTrue(window.settings.pause_before_b13)
+                self.assertTrue(window.settings.two_fa_enabled)
                 saved.assert_called_once_with(window.settings)
             finally:
                 window.root.withdraw()
@@ -166,7 +173,7 @@ class DesktopLayoutTests(unittest.TestCase):
                             window.detail_entries["full_name"].winfo_rooty())
             self.assertLess(window.single_account_line.winfo_rooty(),
                             window.detail_entries["full_name"].winfo_rooty())
-            self.assertEqual("disabled", window.apply_single_account_button.cget("state"))
+            self.assertEqual("normal", window.apply_single_account_button.cget("state"))
             self.assertTrue(window.preview_table.winfo_manager())
             window.draft.locked = False
             window._refresh_devices()

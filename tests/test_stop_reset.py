@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from amazon_android.desktop import Window
+from amazon_android.desktop import Window, OTP_RECOVERY_OFFER
 from amazon_android.batch_state import BatchDraft
 from amazon_android.core import ToolError
 from amazon_android.post_menu import PostMenuSession
@@ -197,7 +197,7 @@ class StopResetTests(unittest.TestCase):
         w.values = [{key: Cell('keep' if index != 4 else 'old')
                      for key in ('host', 'port', 'username', 'proxy_password',
                                  'phone', 'amazon_password', 'full_name', 'card',
-                                 'otp_url', 'profile_name')}
+                                 'otp_url', 'two_fa', 'profile_name')}
                     for index in range(6)]
         w.jobs = {}
         w.otp_codes = ['old'] * 6
@@ -245,7 +245,7 @@ class StopResetTests(unittest.TestCase):
                 w.jobs = {}
                 w.count.get.return_value = '1'
                 w.values = [{key: Cell() for key in
-                             ('phone', 'amazon_password', 'full_name', 'card', 'otp_url')}]
+                             ('phone', 'amazon_password', 'full_name', 'card', 'otp_url', 'two_fa')}]
                 w.otp_codes = ['old']
                 w.otp_status = ['old']
                 w.single_account_line = Mock()
@@ -343,6 +343,7 @@ class StopResetTests(unittest.TestCase):
                 'state': 'Offline', 'device_id': 'device-three'}), \
              patch('amazon_android.runner._start_and_confirm', return_value={
                 'state': 'Starting', 'device_id': 'device-three'}) as start, \
+             patch('amazon_android.runner.open_adb_shell', side_effect=ToolError('ADB chưa sẵn sàng')), \
              patch('amazon_android.runner._prepare_phone', return_value='done') as prepare:
             retry_preparation(job, registry, Mock(), threading.Event(),
                               start_if_offline=True)
@@ -357,9 +358,11 @@ class StopResetTests(unittest.TestCase):
         emit = Mock(); ready = Mock()
         with patch('amazon_android.runner.open_adb_shell', return_value={
                 'serial': '127.0.0.1:5003'}) as shell, \
+             patch('amazon_android.runner.collapse_terminal_panel') as collapse, \
              patch('amazon_android.runner._prepare_phone') as prepare:
             retry_preparation(job, registry, emit, threading.Event(), ready)
         self.assertEqual(shell.call_args.args, ('q3', 'device-three'))
+        collapse.assert_called_once_with('q3', 'device-three', stop=shell.call_args.kwargs['stop'])
         ready.assert_called_once_with(2, 'q3', 'device-three', '127.0.0.1:5003')
         prepare.assert_not_called()
         self.assertEqual(emit.call_args.args[2], 'done')
@@ -548,6 +551,30 @@ class StopResetTests(unittest.TestCase):
         w=self.window(); w.post_menu_resume_after_stop={0}
         w._request_stop()
         self.assertEqual(w.post_menu_resume_after_stop,set())
+
+    def test_screen_probe_event_starts_live_screen_reconciliation(self):
+        w = self.window()
+        w.status = [('đang nối', 'running')]
+        w.values = [{'profile_name': Mock()}]
+        w.selected = 0; w.detail_status = Mock(); w.root = Mock()
+        w.events.put((0, 'đã đọc màn', 'live_resume_ready', 'q1'))
+        with patch.object(w, '_start_post_menu') as start:
+            w._poll()
+        start.assert_called_once_with(0, resume_current=True)
+
+    def test_sms_fallback_is_offered_after_live_screen_probe(self):
+        w = self.window()
+        w.status = [('đang nối', 'running')]
+        w.values = [{'profile_name': Mock()}]
+        w.selected = 0; w.detail_status = Mock(); w.root = Mock()
+        w.post_menu_sessions[0] = PostMenuSession('batch', 0, 'q1', state='PAUSED',
+                                                  last_error='b11: ' + OTP_RECOVERY_OFFER)
+        w.events.put((0, OTP_RECOVERY_OFFER, 'post_paused', 'q1'))
+        with patch.object(w, '_start_post_menu') as start, \
+             patch.object(w, '_read_browser_otp', return_value=True) as offer:
+            w._poll()
+        offer.assert_called_once_with(0)
+        start.assert_called_once_with(0)
 
     def test_late_stop_event_cannot_mark_resumed_phone_stopped(self):
         w=self.window(); w.status=[('Đang tự động hóa','post_running')]

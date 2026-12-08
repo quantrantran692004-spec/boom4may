@@ -24,6 +24,8 @@ LOOPBACK_SERIAL = re.compile(r"^(?:127\.0\.0\.1|localhost):([1-9]\d{0,4})$")
 @dataclass(frozen=True)
 class CloudPhone:
     serial: str
+    # Set only for a MoreLogin relay created by this tool process.
+    relay_owner_pid: int | None = None
 
     def __post_init__(self) -> None:
         match = LOOPBACK_SERIAL.fullmatch(self.serial)

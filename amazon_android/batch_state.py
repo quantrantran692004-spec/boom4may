@@ -17,19 +17,27 @@ class BatchDraft:
 
     @property
     def count(self) -> int:
-        # Show every pasted Amazon row even before its matching proxy is pasted.
-        return self.account_count or max(1, min(self.proxy_count, MAX_PROFILES))
+        # Keep newly pasted proxy and Amazon rows visible until both are filled.
+        return max(1, self.account_count, min(self.proxy_count, MAX_PROFILES))
 
     def replace(self, kind: str, count: int) -> None:
         if self.locked:
             raise ToolError("Mẻ đã chạy; bấm Mẻ mới để nhập dữ liệu khác")
+        self.extend(kind, count)
+
+    def extend(self, kind: str, count: int) -> None:
+        """Grow an in-memory draft without changing rows already launched."""
         limit = 100 if kind == "proxy" else MAX_PROFILES
         if not 1 <= count <= limit:
             raise ToolError("Danh sách proxy tối đa 100 dòng" if kind == "proxy"
                             else "Thông tin tài khoản cần 1–12 hàng")
         if kind == "proxy":
+            if self.locked and count < self.proxy_count:
+                raise ToolError("Không thể giảm số proxy của mẻ đang chạy")
             self.proxy_count = count
         elif kind == "account":
+            if self.locked and count < self.account_count:
+                raise ToolError("Không thể giảm số hàng Amazon của mẻ đang chạy")
             self.account_count = count
         else:
             raise ValueError("Unknown batch column")

@@ -5,10 +5,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from amazon_android.cloud import CloudPhone
+from amazon_android.core import ToolError
 from amazon_android.create_address_flow import build_create_address_steps
 from amazon_android.desktop import POST_MENU_STEP_FACTORIES
-from amazon_android.post_menu import AttemptDeadline, RegistrationState
+from amazon_android.post_menu import AttemptDeadline, PostMenuSession, RegistrationState
 from amazon_android.random_prefix import build_post_auth_steps
+from amazon_android.runner import RunJob
 
 
 def node(label, y=100):
@@ -54,12 +56,13 @@ class CreateAddressFlowTests(unittest.TestCase):
         action = build_create_address_steps(self.phone, self.state)[0].action
         target = dict(node('Account', 145), vision='true')
         with patch('amazon_android.create_address_flow._read_text_region',
-                   return_value=[node('Orders'), target]) as text_read, \
+                   side_effect=[[node('Your Orders'), node('Buy Again'), target],
+                                [node('Orders'), node('Account settings', 700)]]) as text_read, \
              patch('amazon_android.create_address_flow._tap_for_transition') as tap, \
              patch.object(self.stop, 'wait', return_value=False) as wait:
             action(None, self.deadline, self.stop)
         self.assertAlmostEqual(wait.call_args_list[0].args[0], 3, delta=.2)
-        text_read.assert_called_once()
+        self.assertEqual(text_read.call_count, 2)
         tap.assert_called_once()
         self.assertIs(tap.call_args.args[1], target)
         self.assertIn(23, self.state.create_address_completed)
@@ -72,7 +75,8 @@ class CreateAddressFlowTests(unittest.TestCase):
         ready_at = self.state.create_address_wait_until[23]
         self.assertNotIn(23, self.state.create_address_completed)
         with patch('amazon_android.create_address_flow._read_text_region',
-                   return_value=[dict(node('Account', 145), vision='true')]), \
+                   side_effect=[[node('Buy Again'), dict(node('Account', 145), vision='true')],
+                                [node('Account settings', 700)]]), \
              patch('amazon_android.create_address_flow._tap_for_transition') as tap, \
              patch.object(self.stop, 'wait', return_value=False) as wait:
             action(None, self.deadline, self.stop)
@@ -80,6 +84,44 @@ class CreateAddressFlowTests(unittest.TestCase):
                                max(0, ready_at-time.monotonic()), delta=.2)
         tap.assert_called_once()
         self.assertIn(23, self.state.create_address_completed)
+
+    def test_b23_missed_tap_stays_on_step_and_retries_only_on_old_screen(self):
+        action = build_create_address_steps(self.phone, self.state)[0].action
+        old_screen = [node('Account', 145), node('Buy Again', 350)]
+        opened = [node('Orders'), node('Account settings', 700)]
+        with patch('amazon_android.create_address_flow._read_text_region',
+                   side_effect=[old_screen, old_screen, old_screen, opened]), \
+             patch('amazon_android.create_address_flow._tap_for_transition') as tap, \
+             patch('amazon_android.create_address_flow.time.monotonic',
+                   side_effect=[100, 104, 104, 105, 105, 107, 107, 108, 108, 109]):
+            action(None, self.deadline, self.stop)
+        self.assertEqual(tap.call_count, 2)
+        self.assertIn(23, self.state.create_address_completed)
+
+    def test_b23_does_not_complete_after_dispatched_tap_without_page(self):
+        action = build_create_address_steps(self.phone, self.state)[0].action
+        old_screen = [node('Account', 145), node('Buy Again', 350)]
+        with patch('amazon_android.create_address_flow._read_text_region',
+                   return_value=old_screen), \
+             patch('amazon_android.create_address_flow._tap_for_transition') as tap, \
+             patch.object(self.stop, 'wait', return_value=False):
+            with self.assertRaisesRegex(Exception, 'chưa xác nhận trang Account'):
+                action(None, self.deadline, self.stop)
+        self.assertNotIn(23, self.state.create_address_completed)
+        self.assertEqual(tap.call_count, 1)
+
+    def test_b24_recovers_old_completion_marker_before_scrolling(self):
+        self.state.create_address_completed.add(23)
+        action = build_create_address_steps(self.phone, self.state)[1].action
+        with patch('amazon_android.create_address_flow._read_text_region',
+                   side_effect=[[node('Account', 145), node('Buy Again', 350)],
+                                [node('Your Addresses', 480)]]), \
+             patch('amazon_android.create_address_flow.cloud_adb') as adb, \
+             patch('amazon_android.create_address_flow._tap_for_transition') as tap:
+            action(None, self.deadline, self.stop)
+        adb.assert_not_called()
+        tap.assert_called_once()
+        self.assertIn(24, self.state.create_address_completed)
 
     def test_b24_skips_scroll_when_addresses_visible(self):
         self.state.create_address_completed.add(23)
@@ -132,6 +174,54 @@ class CreateAddressFlowTests(unittest.TestCase):
         self.assertEqual(sum(call.args[1:4] == ('shell', 'input', 'swipe')
                              for call in adb.call_args_list), 1)
         self.assertIn(24, self.state.create_address_completed)
+
+    def test_b24_keeps_scrolling_when_ocr_omits_account_landmarks(self):
+        self.state.create_address_completed.add(23)
+        action = build_create_address_steps(self.phone, self.state)[1].action
+        screens = [[node('Orders')], [node('Contact Us')], [node('Your Addresses', 480)]]
+        with patch('amazon_android.create_address_flow._read_text_region', side_effect=screens), \
+             patch('amazon_android.create_address_flow.cloud_adb',
+                   return_value=SimpleNamespace(stdout='Physical size: 420x910')) as adb, \
+             patch.object(self.stop, 'wait', return_value=False):
+            action(None, self.deadline, self.stop)
+        self.assertEqual(sum(c.args[1:4] == ('shell', 'input', 'swipe')
+                             for c in adb.call_args_list), 2)
+        self.assertFalse(any('KEYCODE_BACK' in c.args for c in adb.call_args_list))
+        self.assertIn(24, self.state.create_address_completed)
+
+    def test_b24_recovers_from_many_ocr_errors_then_scrolls_and_finds_address(self):
+        session = PostMenuSession('batch', 0, 'q1', registration=self.state)
+        self.state.create_address_completed.add(23)
+        step = build_create_address_steps(self.phone, self.state)[1]
+        reads = [ToolError('temporary OCR failure') for _ in range(32)] + [
+            [node('Orders')], [node('Your Addresses', 480)]]
+        events = []
+        with patch('amazon_android.create_address_flow._read_text_region', side_effect=reads), \
+             patch('amazon_android.create_address_flow.cloud_adb',
+                   return_value=SimpleNamespace(stdout='Physical size: 420x910')) as adb, \
+             patch.object(self.stop, 'wait', return_value=False):
+            session.run(RunJob(0, 'batch', None), (step,),
+                        lambda *event: events.append(event), self.stop)
+        self.assertEqual(session.state, 'DONE')
+        self.assertIn(24, self.state.create_address_completed)
+        self.assertTrue(any(c.args[1:4] == ('shell', 'input', 'swipe')
+                            for c in adb.call_args_list))
+        self.assertTrue(any('tự đọc lại' in event[1] for event in events))
+
+    def test_b24_resumes_scrolling_down_after_one_reverse(self):
+        self.state.create_address_completed.add(23)
+        action = build_create_address_steps(self.phone, self.state)[1].action
+        same = [node('Orders')]
+        with patch('amazon_android.create_address_flow._read_text_region',
+                   side_effect=[same, same, same, same, [node('Your Addresses', 480)]]), \
+             patch('amazon_android.create_address_flow.cloud_adb',
+                   return_value=SimpleNamespace(stdout='Physical size: 420x910')) as adb, \
+             patch.object(self.stop, 'wait', return_value=False):
+            action(None, self.deadline, self.stop)
+        swipes = [c.args for c in adb.call_args_list if c.args[1:4] == ('shell', 'input', 'swipe')]
+        self.assertEqual(len(swipes), 4)
+        self.assertLess(int(swipes[2][5]), int(swipes[2][7]))
+        self.assertGreater(int(swipes[3][5]), int(swipes[3][7]))
 
     def test_b24_first_account_frame_scrolls_when_focus_probe_is_transient(self):
         self.state.create_address_completed.add(23)

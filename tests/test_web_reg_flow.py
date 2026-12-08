@@ -59,6 +59,24 @@ class WebRegFlowTests(unittest.TestCase):
         with patch("amazon_android.web_reg_flow._visual", return_value=otp_page("123456")):
             self.assertEqual(resume_web_index(self.phone, self.stop, self.state), 10)
 
+    def test_name_input_replaces_ocr_prefix_once_and_reuses_sent_marker(self):
+        partial = name_page("Example")
+        partial[2]["vision"] = "true"
+        with patch("amazon_android.web_reg_flow._wait_page", return_value=partial), \
+             patch("amazon_android.web_reg_flow._tap") as tap, \
+             patch("amazon_android.web_reg_flow._clear_name_input") as clear, \
+             patch("amazon_android.web_reg_flow.type_characters") as typed, \
+             patch.object(self.stop, "wait", return_value=False):
+            self.steps[7].action(self.job, AttemptDeadline(90), self.stop)
+            self.steps[7].action(self.job, AttemptDeadline(90), self.stop)
+        typed.assert_called_once()
+        self.assertEqual(typed.call_args.args[1], "Example User")
+        clear.assert_called_once()
+        tap.assert_called_once()
+
+    def test_name_form_is_recognized_without_create_heading(self):
+        self.assertEqual(_page(name_page("Example User")[1:]), "NAME_FILLED")
+
     def test_b5_taps_continue_then_proceed_on_intermediate_screen(self):
         intermediate = [node("Looks like you're new to Amazon", 110),
                         node("Proceed to create an account", 215)]

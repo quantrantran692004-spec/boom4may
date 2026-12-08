@@ -1,4 +1,7 @@
 import unittest
+import os
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -6,6 +9,14 @@ from amazon_android import launcher
 
 
 class LauncherTests(unittest.TestCase):
+    def test_desktop_imports_when_taskbar_starts_outside_project(self):
+        env = os.environ.copy()
+        env.pop('PYTHONPATH', None)
+        result = subprocess.run([sys.executable, '-c', 'import amazon_android.desktop'],
+                                cwd=Path(sys.executable).parent, env=env,
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_standard_shortcut_uses_project_runtime_with_installed_ocr(self):
         with patch.object(Path, "is_file", return_value=True), \
              patch.object(launcher.sys, "executable", "C:/other/pythonw.exe"), \

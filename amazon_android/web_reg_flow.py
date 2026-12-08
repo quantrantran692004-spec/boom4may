@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
 from . import ui_backend
+from .account_flow import _clear_name_input, _same_name
 from .cloud import CloudPhone, cloud_adb, cloud_screenshot
 from .core import ToolError
 from .otp import wait_for_new_otp
@@ -435,7 +436,8 @@ def _page(nodes):
     if otp_label and (field := _field(nodes, otp_label)) is not None:
         digits = re.sub(r"\D", "", _text(field)) if field else ""
         return "OTP_FILLED" if len(digits) == 6 else "OTP"
-    if "first and last name" in labels and "create account" in labels:
+    if "first and last name" in labels and (
+            "create account" in labels or _field(nodes, "First and last name") is not None):
         field = _field(nodes, "First and last name")
         return "NAME_FILLED" if field and _text(field) else "NAME"
     if "looks like you're new to amazon" in labels or "proceed to create an account" in labels:
@@ -537,7 +539,7 @@ def _account(job, *, require_name=True):
     return job.account
 
 
-def _type_field(phone, nodes, stop, label, value):
+def _type_field(phone, nodes, stop, label, value, *, state=None):
     field = _field(nodes, label)
     if field is None:
         nodes = nodes + _visual(phone, stop)
@@ -545,14 +547,19 @@ def _type_field(phone, nodes, stop, label, value):
     if field is None:
         raise WebStepBlocked(f"Chưa thấy ô {label}; kiểm tra màn rồi Tiếp tục")
     current = _text(field)
-    if current == value:
+    name = label == "First and last name"
+    if current == value or name and (_same_name(current, value) or
+            field.get("vision") == "true" and state is not None and state.name_input_value == value):
         return
-    if field.get("vision") == "true" and current:
+    if not name and field.get("vision") == "true" and current:
         raise WebStepBlocked(f"OCR chưa xác nhận đủ ô {label}; kiểm tra rồi Tiếp tục")
-    if current and not value.startswith(current):
+    if not name and current and not value.startswith(current):
         raise WebStepBlocked(f"Ô {label} có nội dung khác hàng máy; sửa trên máy rồi Tiếp tục")
     _tap(phone, field)
-    if current:
+    if name and current:
+        _clear_name_input(phone, AttemptDeadline(30))
+        current = ""
+    elif current:
         cloud_adb(phone, "shell", "input", "keyevent", "KEYCODE_MOVE_END", timeout=5)
     try:
         type_characters(phone, value[len(current):], AttemptDeadline(90), stop,
@@ -560,17 +567,61 @@ def _type_field(phone, nodes, stop, label, value):
     except ToolError as exc:
         fresh = _snapshot(phone, stop)
         observed = _field(fresh, label)
-        if observed is None or _text(observed) != value:
+        if observed is None or not (_same_name(_text(observed), value) if name else _text(observed) == value):
             raise WebStepBlocked(f"Gõ ô {label} chưa chắc chắn; kiểm tra rồi Tiếp tục") from exc
+    if name and state is not None:
+        state.name_input_value = value
     if stop.wait(.35):
         raise WebStepBlocked("Đã dừng khi đang chờ ký tự cuối")
 
 
-def resume_web_index(phone, stop, state):
+def resume_web_index(phone, stop, state, current=None):
     """Use the live page when Continue follows a manual repair."""
     nodes = _visual(phone, stop)
     page = _page(nodes)
     login = state.flow_mode == LOGIN_BY_WEB
+    if current is not None and not (_address_bar(nodes) is not None and _amazon_url(nodes) is None):
+        # A later address screen is stronger evidence than an old RAM marker.
+        stage = None
+        saved = any(_visible(n) and _text(n).strip().casefold() == 'address saved' for n in nodes)
+        if saved:
+            stage = 17
+        elif _web_address_target(nodes, 11) is not None:
+            stage = 11
+        elif _web_address_target(nodes, 12) is not None:
+            stage = 12
+        elif _web_address_target(nodes, 13) is not None:
+            stage = 13
+        else:
+            labels = {_text(n).strip().casefold() for n in nodes if _visible(n)}
+            has_zip = any(re.fullmatch(r'\d{5}(?:-\d{4})?', label) for label in labels)
+            default_target = _web_address_target(nodes, 16)
+            populated = has_zip and any(label.rstrip(':') == 'city' for label in labels) and any(
+                label.rstrip(':') in {'street address', 'address line 1'} for label in labels)
+            if has_zip and (default_target is not None or populated):
+                stage = 17 if default_target and _web_default_checked(nodes) is True else 16
+            elif state.create_address_prefix and (
+                    _web_prefix_visible(nodes, state.create_address_prefix) or
+                    _web_address_target(nodes, 15, state.create_address_prefix)):
+                state.web_address_prefix_sent = True
+                stage = 15
+            elif _web_address_target(nodes, 14) is not None:
+                stage = 14
+        if stage is not None:
+            offset = 0 if login else 2
+            target = stage + offset
+            if target < current:
+                state.web_address_completed.difference_update(range(stage, 18))
+                state.web_address_tap_sent.difference_update(range(stage, 17))
+                if stage <= 14:
+                    state.web_address_prefix_sent = False
+                    state.web_address_suggestion_sent = False
+            state.web_create_sent = True
+            state.web_post_done = True
+            state.web_address_completed.update(range(10, stage))
+            if saved:
+                state.web_address_completed.add(17)
+            return target
     if state.web_create_sent:
         if state.web_post_done:
             offset = 0 if login else 2
@@ -807,7 +858,7 @@ def build_web_reg_steps(phone, state, on_otp=lambda _code: None,
         nodes = _wait_page(phone, stop, {"NAME", "NAME_FILLED", "OTP", "OTP_FILLED"},
                            "ô nhập tên", seconds=40)
         if _page(nodes) in {"NAME", "NAME_FILLED"}:
-            _type_field(phone, nodes, stop, "First and last name", data.full_name)
+            _type_field(phone, nodes, stop, "First and last name", data.full_name, state=state)
 
     def b7(job, deadline, stop):
         _account(job)
@@ -1086,8 +1137,19 @@ def build_web_reg_steps(phone, state, on_otp=lambda _code: None,
             state.web_address_completed.add(16)  # Never toggle twice after uncertain ADB.
             return
         target = _web_address_target(nodes, 16)
+        for _ in range(8):
+            if target is not None:
+                break
+            _slow_drag(phone, nodes, stop)
+            if stop.wait(.5):
+                raise WebStepBlocked('Đã dừng khi tìm địa chỉ mặc định')
+            nodes = _web_address_read(phone, stop)
+            if _web_default_checked(nodes) is True:
+                state.web_address_completed.add(16)
+                return
+            target = _web_address_target(nodes, 16)
         if target is None:
-            target = _web_address_wait(phone, stop, 16)
+            raise WebStepBlocked('b16: chưa thấy ô địa chỉ mặc định sau khi cuộn')
         state.web_address_tap_sent.add(16)
         _tap(phone, target)
         state.web_address_completed.add(16)

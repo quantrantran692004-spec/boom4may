@@ -222,6 +222,35 @@ class AddressDetailTests(unittest.TestCase):
         tap.assert_called_once()
         self.assertIn(28, self.state.create_address_completed)
 
+    def test_b28_resume_reenters_number_when_street_placeholder_is_still_visible(self):
+        from amazon_android import create_address_detail_flow as flow
+        self.state.create_address_completed.update({26, 27})
+        self.state.create_address_prefix = '545'
+        self.state.create_address_prefix_sent = True
+        self.state.create_address_prefix_sent_at = flow.time.monotonic() - 60
+        self.state.create_address_prefix_attempts = 1
+        blank = [item('Street address', 220, vision='true'),
+                 item('Street address or P.O. Box', 260, vision='true'),
+                 item('Unit or suite number', 320, vision='true')]
+        suggestion = [item('545 Main St', 300, vision='true')]
+        with patch.object(flow, '_read_text_region', side_effect=[blank, suggestion]), \
+             patch.object(flow, '_foreground'), patch.object(flow, '_tap') as tap, \
+             patch.object(flow, 'cloud_adb') as adb, \
+             patch.object(self.stop, 'wait', return_value=False):
+            build_create_address_detail_steps(self.phone, self.state)[2].action(
+                None, self.deadline, self.stop)
+        self.assertEqual([call.args[4] for call in adb.call_args_list], list('545'))
+        self.assertEqual(tap.call_count, 2)
+        self.assertEqual(self.state.create_address_prefix_attempts, 2)
+        self.assertIn(28, self.state.create_address_completed)
+
+    def test_blank_street_recovery_requires_visible_street_placeholder(self):
+        from amazon_android import create_address_detail_flow as flow
+        label = item('Street address', 220, vision='true')
+        self.assertIsNone(flow._blank_street_target([label]))
+        self.assertIsNone(flow._blank_street_target([
+            label, item('545 Main Street', 270, vision='true')]))
+
     def test_native_fallback_does_not_restart_phone_ocr_reader(self):
         from amazon_android import create_address_detail_flow as flow
         reader = SimpleNamespace(call=Mock(return_value=[]))
@@ -475,6 +504,65 @@ class AddressDetailTests(unittest.TestCase):
         self.assertIn(31, self.state.create_address_completed)
         self.assertIsNotNone(self.state.create_address_person_tapped_at)
 
+
+    def test_b26_accepts_search_screen_in_crop_without_native_fallback(self):
+        from amazon_android import create_address_detail_flow as flow
+        search = [item('Enter an address manually', 300)]
+        with patch.object(flow, '_read_text_region', return_value=search), \
+             patch.object(flow, '_bounded_native', side_effect=AssertionError('stale native')), \
+             patch.object(flow, '_tap_for_transition') as tap:
+            build_create_address_detail_steps(self.phone, self.state)[0].action(
+                None, self.deadline, self.stop)
+        tap.assert_not_called()
+        self.assertIn(26, self.state.create_address_completed)
+
+    def test_b26_reads_wider_screen_after_tap_before_repeating(self):
+        from amazon_android import create_address_detail_flow as flow
+        old = [item('Your Addresses', 90), item('Add a new address', 150)]
+        destination = [item('Enter an address manually', 730)]
+        taps = []
+        def read(phone, deadline, stop, crop, **kwargs):
+            self.assertEqual(phone, self.phone)
+            if crop == (.05, .95) and taps:
+                return destination
+            return old
+        with patch.object(flow, '_read_text_region', side_effect=read), \
+             patch.object(flow, '_foreground'), \
+             patch.object(flow, '_tap_for_transition', side_effect=lambda *_: taps.append(1)), \
+             patch.object(self.stop, 'wait', return_value=False):
+            build_create_address_detail_steps(self.phone, self.state)[0].action(
+                None, self.deadline, self.stop)
+        self.assertEqual(taps, [1])
+        self.assertIn(26, self.state.create_address_completed)
+
+    def test_b26_checks_direct_screen_before_stopping_after_three_taps(self):
+        from amazon_android import create_address_detail_flow as flow
+        old = [item('Add a new address', 150)]
+        destination = [item('Enter an address manually', 730)]
+        taps = []
+        def read(phone, deadline, stop, crop, **kwargs):
+            return destination if kwargs.get('direct_visual') else old
+        with patch.object(flow, '_read_text_region', side_effect=read), \
+             patch.object(flow, '_foreground'), \
+             patch.object(flow, '_tap_for_transition', side_effect=lambda *_: taps.append(1)), \
+             patch.object(self.stop, 'wait', return_value=False):
+            build_create_address_detail_steps(self.phone, self.state)[0].action(
+                None, self.deadline, self.stop)
+        self.assertEqual(len(taps), 3)
+        self.assertIn(26, self.state.create_address_completed)
+
+    def test_b26_keeps_step_when_no_transition_can_be_confirmed(self):
+        from amazon_android import create_address_detail_flow as flow
+        old = [item('Add a new address', 150)]
+        with patch.object(flow, '_read_text_region', return_value=old), \
+             patch.object(flow, '_foreground'), \
+             patch.object(flow, '_tap_for_transition') as tap, \
+             patch.object(self.stop, 'wait', return_value=False):
+            with self.assertRaisesRegex(ToolError, 'chưa xác nhận màn tiếp theo'):
+                build_create_address_detail_steps(self.phone, self.state)[0].action(
+                    None, self.deadline, self.stop)
+        self.assertEqual(tap.call_count, 3)
+        self.assertNotIn(26, self.state.create_address_completed)
 
 if __name__ == '__main__':
     unittest.main()

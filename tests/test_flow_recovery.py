@@ -26,6 +26,59 @@ class FlowRecoveryTests(unittest.TestCase):
         self.deadline = AttemptDeadline(180)
         self.stop = threading.Event()
 
+    def test_name_accepts_spacing_and_case_without_typing_again(self):
+        with patch.object(flow, "type_characters") as typed, \
+             patch.object(flow, "_tap_input") as focus:
+            flow._type_name_field(self.phone, "Example User", self.deadline, self.stop,
+                                  nodes=form("  EXAMPLE   user "), state=RegistrationState())
+        typed.assert_not_called()
+        focus.assert_not_called()
+
+    def test_name_replaces_incomplete_ocr_and_resume_does_not_append(self):
+        partial = form("Example")
+        partial[-1]["vision"] = "true"
+        state = RegistrationState()
+        with patch.object(flow, "_tap") as tap, \
+             patch.object(flow, "_clear_name_input") as clear, \
+             patch.object(flow, "type_characters") as typed, \
+             patch.object(flow, "_read_nodes") as read, \
+             patch.object(self.stop, "wait", return_value=False):
+            for _ in range(2):
+                flow._type_name_field(self.phone, "Example User", self.deadline, self.stop,
+                                      nodes=partial, state=state)
+        clear.assert_called_once()
+        tap.assert_called_once()
+        typed.assert_called_once_with(self.phone, "Example User", self.deadline, self.stop)
+        read.assert_not_called()
+        self.assertEqual(state.name_input_value, "Example User")
+
+    def test_name_retry_does_not_retype_when_native_node_omits_value(self):
+        state = RegistrationState(name_input_value="Example User")
+        with patch.object(flow, "_tap") as tap, patch.object(flow, "type_characters") as typed:
+            flow._type_name_field(self.phone, "Example User", self.deadline, self.stop,
+                                  nodes=form("", focused="false"), state=state)
+        tap.assert_not_called()
+        typed.assert_not_called()
+
+    def test_name_uncertain_delivery_keeps_error_if_fresh_value_is_partial(self):
+        state = RegistrationState()
+        with patch.object(flow, "type_characters", side_effect=ToolError("input failed")), \
+             patch.object(flow, "_read_nodes", return_value=form("Example")):
+            with self.assertRaisesRegex(ToolError, "input failed"):
+                flow._type_name_field(self.phone, "Example User", self.deadline, self.stop,
+                                      nodes=form(), state=state)
+        self.assertEqual(state.name_input_value, "")
+
+    def test_name_clear_fallback_deletes_whole_name_when_select_all_unavailable(self):
+        with patch.object(flow, "cloud_adb", return_value=SimpleNamespace(returncode=1)) as adb:
+            flow._clear_name_input(self.phone, self.deadline)
+        deletion = adb.call_args.args
+        self.assertIn("KEYCODE_MOVE_END", deletion)
+        self.assertEqual(deletion.count("KEYCODE_DEL"), 100)
+
+    def test_name_form_does_not_require_heading_with_one_labeled_field(self):
+        self.assertEqual(flow.screen(form()[1:]), "CREATE_FORM")
+
     def test_ocr_recovers_failed_dump_then_skips_next_hierarchy_read(self):
         with patch.object(flow, "_read_hierarchy", side_effect=flow._UiReadIncomplete("dump")) as hierarchy, \
              patch.object(flow, "_read_visual_nodes", return_value=form()):

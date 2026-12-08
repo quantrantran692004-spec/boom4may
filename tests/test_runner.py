@@ -8,9 +8,10 @@ from unittest.mock import patch
 from amazon_android.core import ToolError
 from amazon_android.profile_registry import ProfileRegistry
 from amazon_android.proxy_reserve import ProxyReserve
-from amazon_android.runner import (AccountData, RunJob, _wait_for_web_profile,
+from amazon_android.runner import (AccountData, RunJob, _wait_for_web_profile, _manual_amazon_screen,
                                    run_batch, retry_preparation)
-from amazon_android.settings import LOGIN_BY_WEB, REG_BY_WEB
+from amazon_android.cloud import CloudPhone
+from amazon_android.settings import CHANGE_US_FROM_START, LOGIN_BY_WEB, REG_BY_WEB
 from amazon_android.swarmote_desktop import (ProfileCreateNotSubmitted,
     ProfileCountryUnknown,
     ProfileManagerWindowError, ProfileNotFound, ProfileStartNotSubmitted,
@@ -99,6 +100,8 @@ class RunnerTests(unittest.TestCase):
              patch("amazon_android.runner.collapse_apps_panel",
                    side_effect=lambda *_a, **_k: self.calls.append('collapse')
                    if trace_preparation else None), \
+             patch("amazon_android.runner.collapse_terminal_panel",
+                   side_effect=lambda name, *_a, **_k: self.calls.append('close_terminal:' + name)), \
              patch("amazon_android.runner.open_home_menu", side_effect=menu):
             result = run_batch(jobs or self.jobs, self.registry,
                                lambda *event: events.append(event), self.stop,
@@ -202,6 +205,65 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.calls, ["start:q1"])
         self.assertEqual(events[-1][2], "web_ready")
 
+    def test_preparation_continue_adopts_manually_advanced_amazon_screen(self):
+        self.registry.reserve('batch', 0, self.status)
+        self.existing.add('q1')
+        self.running.add('q1')
+        self.registry.mark('batch', 0, 'ERROR', device_id='ACNq1', stage='APP_INSTALLED')
+        events, ready = [], []
+        with patch('amazon_android.runner.profile_status', self.status), \
+             patch('amazon_android.runner.open_adb_shell', return_value={'serial': '127.0.0.1:5001'}), \
+             patch('amazon_android.runner._manual_amazon_screen', return_value=True), \
+             patch('amazon_android.runner.collapse_terminal_panel'), \
+             patch('amazon_android.runner.install_amazon') as install, \
+             patch('amazon_android.runner.open_home_menu') as menu:
+            retry_preparation(self.jobs[0], self.registry, lambda *e: events.append(e), self.stop,
+                              menu_ready=lambda *args: ready.append(args), start_if_offline=True)
+        self.assertEqual(events[-1][2], 'live_resume_ready')
+        self.assertEqual(ready[0][3], '127.0.0.1:5001')
+        install.assert_not_called()
+        menu.assert_not_called()
+
+    def test_preparation_screen_probe_recognizes_sms_and_keeps_unknown_screen(self):
+        phone = CloudPhone('127.0.0.1:5001')
+        sms = [{'text': text, 'bounds': f'[20,{i*45}][300,{i*45+35}]'} for i, text in
+               enumerate(('Verify mobile number', 'Enter security code'))]
+        with patch('amazon_android.runner.amazon_is_foreground', return_value=True), \
+             patch('amazon_android.account_flow._read_nodes', return_value=sms):
+            self.assertTrue(_manual_amazon_screen(phone, self.stop))
+        with patch('amazon_android.runner.amazon_is_foreground', return_value=True), \
+             patch('amazon_android.account_flow._read_nodes', return_value=[]), \
+             patch('amazon_android.marketplace_flow._read_text_region', return_value=[]):
+            with self.assertRaisesRegex(ToolError, 'giữ nguyên màn'):
+                _manual_amazon_screen(phone, self.stop)
+
+    def test_preparation_screen_probe_retains_google_passkey_sheet(self):
+        phone = CloudPhone('127.0.0.1:5001')
+        sheet = [{'text': text, 'bounds': f'[20,{i*45}][300,{i*45+35}]'} for i, text in
+                 enumerate(('Google', 'Sign in to create passkeys', 'Cancel'))]
+        with patch('amazon_android.runner.amazon_is_foreground', return_value=False), \
+             patch('amazon_android.change_us_flow._raw_nodes', return_value=sheet):
+            self.assertTrue(_manual_amazon_screen(phone, self.stop, CHANGE_US_FROM_START))
+
+    def test_preparation_screen_probe_respects_phone_stop_before_starting(self):
+        self.registry.reserve('batch', 0, self.status)
+        self.existing.add('q1')
+        self.running.add('q1')
+        self.registry.mark('batch', 0, 'ERROR', device_id='ACNq1', stage='APP_INSTALLED')
+        phone_stop = threading.Event()
+        events, ready = [], []
+        def probe(*_args):
+            phone_stop.set()
+            return True
+        with patch('amazon_android.runner.profile_status', self.status), \
+             patch('amazon_android.runner.open_adb_shell', return_value={'serial': '127.0.0.1:5001'}), \
+             patch('amazon_android.runner._manual_amazon_screen', side_effect=probe):
+            retry_preparation(self.jobs[0], self.registry, lambda *e: events.append(e), self.stop,
+                              menu_ready=lambda *args: ready.append(args),
+                              stop_after_step=phone_stop, start_if_offline=True)
+        self.assertEqual(events[-1][2], 'stopped')
+        self.assertEqual(ready, [])
+
     def test_two_running_slots_start_next_phone_when_one_closes(self):
         result, events = self.execute(start_group_size=2)
         self.assertEqual(result['menu_open'], 3)
@@ -284,6 +346,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(ready, [(1, "q2", "ACNq2", "127.0.0.1:5002")])
         self.assertEqual(events[-1][2], "done")
         self.assertNotIn("install:q2", self.calls)
+        self.assertIn("close_terminal:q2", self.calls)
 
     def test_existing_q2_menu_offline_does_not_claim_automation_started(self):
         self.registry.reserve("batch", 1, self.status)

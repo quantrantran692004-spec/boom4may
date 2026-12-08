@@ -15,6 +15,8 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(load_settings(path).account_flow_mode, "create")
             self.assertEqual(load_settings(path).login_followup, "none")
             self.assertFalse(load_settings(path).pause_before_b13)
+            self.assertFalse(load_settings(path).two_fa_enabled)
+            self.assertFalse(load_settings(path).morelogin_enabled)
             save_settings(AppSettings(12, True, "login"), path)
             self.assertEqual(load_settings(path), AppSettings(12, True, "login"))
             for choice in ("address_and_card", "card_only"):
@@ -22,6 +24,12 @@ class SettingsTests(unittest.TestCase):
                 save_settings(selected, path)
                 self.assertEqual(load_settings(path), selected)
             selected = AppSettings(2, False, CHANGE_US_FROM_START)
+            save_settings(selected, path)
+            self.assertEqual(load_settings(path), selected)
+            selected = AppSettings(two_fa_enabled=True)
+            save_settings(selected, path)
+            self.assertEqual(load_settings(path), selected)
+            selected = AppSettings(morelogin_enabled=True)
             save_settings(selected, path)
             self.assertEqual(load_settings(path), selected)
             selected = AppSettings(2, False, REG_BY_WEB)
@@ -59,6 +67,10 @@ class SettingsTests(unittest.TestCase):
             AppSettings(2, False, CHANGE_US_FROM_START, "card_only")
         with self.assertRaises(ToolError):
             AppSettings(pause_before_b13="yes")
+        with self.assertRaises(ToolError):
+            AppSettings(two_fa_enabled="yes")
+        with self.assertRaises(ToolError):
+            AppSettings(morelogin_enabled="yes")
 
 
 if __name__ == "__main__":

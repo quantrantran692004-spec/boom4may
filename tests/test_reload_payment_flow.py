@@ -409,5 +409,76 @@ class ReloadPaymentTests(unittest.TestCase):
         self.assertIn(39, self.state.reload_completed)
 
 
+    def test_b37_finds_card_outside_original_crop(self):
+        from amazon_android import reload_payment_flow as flow
+        self.state.reload_completed.update({32, 33, 34, 36})
+        target = node('Add a credit or debit card', 750)
+        def read(phone, deadline, stop, crop, **kwargs):
+            self.assertEqual(phone, self.phone)
+            return [target] if crop == (.05, .95) else []
+        with patch.object(flow, '_read_text_region', side_effect=read), \
+             patch.object(flow, '_foreground'), patch.object(flow, '_tap') as tap:
+            build_reload_payment_steps(self.phone, self.state)[-3].action(
+                self.job, self.deadline, self.stop)
+        tap.assert_called_once_with(self.phone, target, unittest.mock.ANY)
+        self.assertIn(37, self.state.reload_completed)
+
+    def test_b37_uses_direct_image_when_isolated_reader_fails(self):
+        from amazon_android import reload_payment_flow as flow
+        target = node('Add a credit or debit card', 750)
+        def read(phone, deadline, stop, crop, **kwargs):
+            if kwargs.get('direct_visual'):
+                return [target]
+            raise ToolError('read failed')
+        with patch.object(flow, '_read_text_region', side_effect=read):
+            _, found = flow._read_until(self.phone, self.deadline, self.stop,
+                                        'add a credit or debit card')
+        self.assertIs(found, target)
+
+    def test_b38_finds_all_fields_on_wider_live_image_before_input(self):
+        from amazon_android import reload_payment_flow as flow
+        self.state.reload_completed.update({32, 33, 34, 36, 37})
+        form = [node('Card number', 520), node('Card number', 560),
+                node('Expiration date', 610), node('MM / YY', 650),
+                node('Name on card', 700), node('First and last name', 740)]
+        entered = []
+        def read(phone, deadline, stop, crop, **kwargs):
+            self.assertEqual(phone, self.phone)
+            self.assertFalse(entered)
+            return form if crop == (.05, .95) else []
+        def enter(phone, target, value, deadline, stop):
+            self.assertEqual(phone, self.phone)
+            entered.append((target, value))
+        with patch.object(flow, '_read_text_region', side_effect=read), \
+             patch.object(flow, '_input', side_effect=enter), \
+             patch.object(flow, '_add_button', return_value=node('Add and continue', 800)), \
+             patch.object(flow, '_foreground'), patch.object(flow, '_tap'):
+            build_reload_payment_steps(self.phone, self.state)[-2].action(
+                self.job, self.deadline, self.stop)
+        self.assertEqual([item[0] for item in entered], [form[1], form[3], form[5]])
+        self.assertEqual(self.state.reload_card_fields_sent, {0, 1, 2})
+        self.assertIn(38, self.state.reload_completed)
+
+    def test_b38_uses_direct_image_when_worker_cannot_read_form(self):
+        from amazon_android import reload_payment_flow as flow
+        self.state.reload_completed.update({32, 33, 34, 36, 37})
+        form = [node('Card number', 100), node('Card number', 140),
+                node('Expiration date', 190), node('MM / YY', 230),
+                node('Name on card', 285), node('First and last name', 330)]
+        def read(phone, deadline, stop, crop, **kwargs):
+            if kwargs.get('direct_visual'):
+                return form
+            raise ToolError('worker unavailable')
+        with patch.object(flow, '_read_text_region', side_effect=read) as region, \
+             patch.object(flow, '_input') as enter, \
+             patch.object(flow, '_add_button', return_value=node('Add and continue', 400)), \
+             patch.object(flow, '_foreground'), patch.object(flow, '_tap'), \
+             patch.object(self.stop, 'wait', return_value=False):
+            build_reload_payment_steps(self.phone, self.state)[-2].action(
+                self.job, self.deadline, self.stop)
+        self.assertEqual(enter.call_count, 3)
+        self.assertTrue(region.call_args.kwargs['direct_visual'])
+        self.assertEqual(self.state.reload_card_fields_sent, {0, 1, 2})
+
 if __name__ == '__main__':
     unittest.main()

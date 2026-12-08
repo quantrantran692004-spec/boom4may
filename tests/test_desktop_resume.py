@@ -7,11 +7,26 @@ from unittest.mock import Mock, patch
 from amazon_android.desktop import Window, _automatic_resume_slots
 from amazon_android.batch_state import BatchDraft
 from amazon_android.runner import AccountData, RunJob
-from amazon_android.post_menu import PostMenuStep
+from amazon_android.post_menu import PostMenuSession, PostMenuStep
 from amazon_android.settings import CHANGE_US_FROM_START, LOGIN_BY_WEB, REG_BY_WEB, AppSettings
 
 
 class DesktopResumeTests(unittest.TestCase):
+    def test_continue_reads_screen_before_offering_browser_otp(self):
+        window = Window.__new__(Window)
+        window._previous_work_busy = Mock(return_value=False)
+        window._edited_locked_rows = set()
+        session = PostMenuSession('batch', 0, 'q1', state='PAUSED',
+                                  last_error='b11 nhập OTP: Không đọc được OTP bằng trình duyệt')
+        window.post_menu_sessions = {0: session}
+        window.phone_stop_after_step = {}
+        window.jobs = {0: RunJob(0, 'batch', None)}
+        window._read_browser_otp = Mock()
+        window._start_post_menu = Mock()
+        window._continue_profile(0)
+        window._read_browser_otp.assert_not_called()
+        window._start_post_menu.assert_called_once_with(0)
+
     def test_web_ready_starts_browser_connection_for_its_profile(self):
         window = Window.__new__(Window)
         window.settings = AppSettings(account_flow_mode=REG_BY_WEB)
@@ -72,10 +87,18 @@ class DesktopResumeTests(unittest.TestCase):
                          ["b1", "b2", "b2a", "b2b", "b3", "b4", "b5", "b6", "b7", "b8", "b9", "b9a",
                           "b10", "b11", "b12", "b13", "b14", "b15", "b16", "b17"])
         thread.return_value.start.assert_called_once()
+        window.post_menu_sessions = {}
+        window.post_menu_steps = {}
+        window.post_menu_workers = {}
+        window.manual_slots = {('batch', 0)}
+        with patch('amazon_android.desktop.threading.Thread'):
+            window._start_post_menu(0, web_connected=True)
+        self.assertEqual(window.post_menu_sessions[0].state, 'PAUSED')
+        self.assertEqual(window.post_menu_sessions[0].registration.flow_mode, REG_BY_WEB)
 
     def test_create_session_snapshots_b13_pause_setting(self):
         window = Window.__new__(Window)
-        window.settings = AppSettings(pause_before_b13=True)
+        window.settings = AppSettings(pause_before_b13=True, two_fa_enabled=True)
         window.post_menu_step_factories = {
             0: lambda *_: (PostMenuStep("b12 mở menu", lambda *_: None),
                           PostMenuStep("b13 chọn mục", lambda *_: None))}
@@ -102,12 +125,20 @@ class DesktopResumeTests(unittest.TestCase):
             session = window.post_menu_sessions[0]
             self.assertEqual(session.registration.flow_mode, "create")
             self.assertTrue(session.registration.pause_before_b13)
+            self.assertTrue(session.registration.two_fa_enabled)
             session.state = "PAUSED"
             session.attempts = 1
             window.post_menu_workers = {}
             window.settings = AppSettings(pause_before_b13=False)
             window._start_post_menu(0)
         self.assertTrue(session.registration.pause_before_b13)
+        self.assertTrue(session.registration.two_fa_enabled)
+        window.post_menu_sessions = {}
+        window.post_menu_steps = {}
+        window.post_menu_workers = {}
+        with patch('amazon_android.desktop.threading.Thread'):
+            window._start_post_menu(0, resume_current=True)
+        self.assertEqual(window.post_menu_sessions[0].state, 'PAUSED')
 
     def test_change_us_flow_accepts_proxy_rows_before_b1_guidance(self):
         window = Window.__new__(Window)
@@ -267,13 +298,15 @@ class DesktopResumeTests(unittest.TestCase):
                 "state": "Running", "device_id": "device-q1"}) as status, \
              patch("amazon_android.desktop.open_adb_shell", return_value={
                  "serial": "127.0.0.1:5001"}) as shell, \
-             patch("amazon_android.desktop.verify_menu_open") as menu:
+             patch("amazon_android.desktop.verify_menu_open") as menu, \
+             patch("amazon_android.desktop.collapse_terminal_panel") as collapse:
             on_worker(window._probe_existing_profile, 0, account)
         self.assertEqual(window.attach_events.get_nowait(),
                          ("ready", account, "127.0.0.1:5001"))
         status.assert_called_once_with("q1")
         shell.assert_called_once_with("q1", "device-q1")
         self.assertEqual(menu.call_args.args[0].serial, "127.0.0.1:5001")
+        collapse.assert_called_once_with("q1", "device-q1")
 
     def test_attach_existing_q1_stops_if_offline(self):
         window = Window.__new__(Window)
@@ -300,13 +333,29 @@ class DesktopResumeTests(unittest.TestCase):
                 "state": "Running", "device_id": "device-q2"}) as status, \
              patch("amazon_android.desktop.open_adb_shell", return_value={
                  "serial": "127.0.0.1:5002"}) as shell, \
-             patch("amazon_android.desktop.verify_menu_open") as menu:
+             patch("amazon_android.desktop.verify_menu_open") as menu, \
+             patch("amazon_android.desktop.collapse_terminal_panel") as collapse:
             on_worker(window._probe_existing_profile, 1, account)
         self.assertEqual(window.attach_events.get_nowait(),
                          ("ready", account, "127.0.0.1:5002"))
         status.assert_called_once_with("q2")
         shell.assert_called_once_with("q2", "device-q2")
         self.assertEqual(menu.call_args.args[1], "q2")
+        collapse.assert_called_once_with("q2", "device-q2")
+
+    def test_failed_menu_check_keeps_terminal_open_for_continue(self):
+        from amazon_android.core import ToolError
+        window = Window.__new__(Window)
+        window.attach_events = queue.Queue()
+        with patch("amazon_android.desktop.profile_status", return_value={
+                "state": "Running", "device_id": "device-q1"}), \
+             patch("amazon_android.desktop.open_adb_shell", return_value={
+                 "serial": "127.0.0.1:5001"}), \
+             patch("amazon_android.desktop.verify_menu_open", side_effect=ToolError("menu missing")), \
+             patch("amazon_android.desktop.collapse_terminal_panel") as collapse:
+            on_worker(window._probe_existing_profile, 0, None)
+        collapse.assert_not_called()
+        self.assertEqual(window.attach_events.get_nowait()[0], "error")
 
     def test_q2_menu_without_serial_reports_why_it_cannot_start(self):
         window = Window.__new__(Window)

@@ -128,14 +128,15 @@ class MarketplaceFlowTests(unittest.TestCase):
         self.assertEqual(taps, ['EN'])
         read.assert_called_once()
 
-    def test_b17_does_not_wait_when_b16_found_machine_already_advanced(self):
+    def test_b17_waits_when_b16_found_account_without_person_tap_marker(self):
         state = self.state(); state.marketplace_completed.add(16)
         en = node('EN', '[372,103][400,122]', vision='true')
         with patch.object(flow, '_read_text_region', return_value=[en]), \
-             patch.object(flow, '_pause') as pause, \
+             patch.object(flow, '_pause', side_effect=self.wait) as pause, \
              patch.object(flow, '_tap_for_transition') as tap:
             self.action(17, state)(None, AttemptDeadline(None), self.stop)
-        pause.assert_not_called()
+        pause.assert_called_once_with(self.stop, 10.0)
+        self.assertEqual(state.marketplace_person_tapped_at, 100.0)
         tap.assert_called_once()
 
     def test_b16_finishes_after_one_person_tap_without_waiting_for_account_content(self):

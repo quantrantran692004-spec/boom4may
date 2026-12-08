@@ -202,6 +202,15 @@ def _street_has_address(nodes, field):
                 'street address or p.o. box' not in value)
 
 
+def _blank_street_target(nodes):
+    """Only a visible Street placeholder proves the previous input is absent."""
+    field = _street_field(nodes)
+    if field is None or _text(field) not in {
+            'street address or p.o. box', 'enter street address'}:
+        return None
+    return _street_tap_target(nodes, field)
+
+
 def _suggestions(nodes, field, prefix=None):
     entered_found = False
     if field is not None:
@@ -256,6 +265,24 @@ def _default_box_target(label):
     if center_x < 12:
         return None
     return {'bounds': f'[{center_x-1},{center_y-1}][{center_x+1},{center_y+1}]'}
+
+
+def _default_box_checked(image, label):
+    """Recognize the filled blue checkbox beside the visible form label."""
+    target = _default_box_target(label)
+    if target is None:
+        return None
+    left, top, right, bottom = _bounds(target)
+    x, y = (left + right) // 2, (top + bottom) // 2
+    if x < 9 or y < 9 or x + 9 >= image.width or y + 9 >= image.height:
+        return None
+    rgb = image.convert('RGB')
+    blue = 0
+    for py in range(y - 8, y + 9):
+        for px in range(x - 8, x + 9):
+            red, green, value = rgb.getpixel((px, py))
+            blue += bool(value > red + 25 and green > red + 15 and value >= green - 20)
+    return blue >= 30
 
 
 def _scroll(phone, deadline):
@@ -339,9 +366,9 @@ def build_create_address_detail_steps(phone, state):
             raise ToolError('b29: chưa thấy chữ Make this my default address; giữ bước máy này')
         if number == 28:
             # b27's blue "Enter an address manually" opens the keyboard on
-            # Street address. Send this phone's number immediately; the UI
-            # reads below are for choosing the suggestion, not for typing.
-            if not state.create_address_prefix_sent:
+            # Street address. Remember dispatch separately from proof that the
+            # number reached the field, so a visibly blank form can recover.
+            def send_prefix():
                 if state.create_address_prefix is None:
                     state.create_address_prefix = (
                         state.create_address_proxy_prefix or _new_prefix())
@@ -358,9 +385,12 @@ def build_create_address_detail_steps(phone, state):
                 except ToolError as exc:
                     raise ToolError('b28: chưa rõ số đã được nhập hay chưa; '
                                     'kiểm tra máy rồi bấm Tiếp tục') from exc
-                outer.recovering('b28: đã nhập số tìm địa chỉ; đang tìm gợi ý')
+                outer.recovering('b28: đã gửi số tìm địa chỉ; đang đọc gợi ý')
+            if not state.create_address_prefix_sent:
+                send_prefix()
             if not state.create_address_prefix:
                 raise ToolError('b28: thiếu số tìm địa chỉ của máy này; giữ bước')
+            repair_attempts = 0
             while time.monotonic() < expires:
                 if stop.is_set():
                     raise ToolError('Đã dừng máy này')
@@ -383,11 +413,26 @@ def build_create_address_detail_steps(phone, state):
                 if _populated(visual):
                     state.create_address_completed.add(28)
                     return
+                elapsed = (time.monotonic() - state.create_address_prefix_sent_at
+                           if state.create_address_prefix_sent_at is not None else float('inf'))
+                blank = _blank_street_target(visual)
+                if blank is not None and elapsed >= 5:
+                    if repair_attempts >= 2:
+                        raise ToolError('b28: ô Street vẫn trống sau khi thử nhập; '
+                                        'kiểm tra máy rồi bấm Tiếp tục')
+                    outer.recovering('b28: ô Street còn trống; chạm ô và nhập lại số')
+                    _foreground(phone, deadline)
+                    _tap(phone, blank, deadline)
+                    if stop.wait(.3):
+                        raise ToolError('Đã dừng máy này')
+                    send_prefix()
+                    repair_attempts += 1
+                    continue
                 if (state.create_address_prefix_sent_at is not None and
-                        time.monotonic() - state.create_address_prefix_sent_at >= 45):
-                    raise ToolError('b28: đã nhập số nhưng chưa thấy gợi ý địa chỉ; '
+                        elapsed >= 45):
+                    raise ToolError('b28: chưa thấy gợi ý địa chỉ sau khi gửi số; '
                                     'giữ bước máy này để kiểm tra')
-                outer.recovering('b28: chưa thấy gợi ý sau khi nhập số; đọc lại ảnh')
+                outer.recovering('b28: chưa thấy gợi ý; đọc lại ảnh')
                 if stop.wait(.4):
                     raise ToolError('Đã dừng máy này')
             raise ToolError('b28: hết thời gian đọc gợi ý địa chỉ; giữ bước máy này')
@@ -402,7 +447,8 @@ def build_create_address_detail_steps(phone, state):
                         nodes = _read_text_region(
                             phone, AttemptDeadline(min(18, deadline.remaining()),
                             notice=outer.notice), stop, (.05, .55))
-                        if number == 26 and not (_form(nodes) or _addresses(nodes)):
+                        if number == 26 and not (_search(nodes) or _street_label(nodes) or
+                                                 _addresses(nodes)):
                             nodes = None
                         if number == 27 and not (_street_label(nodes) or _search(nodes)):
                             nodes = None
@@ -411,6 +457,22 @@ def build_create_address_detail_steps(phone, state):
                                       notice=outer.notice), stop, visual=True)
                 except ToolError:
                     pass
+            if (number == 26 and (not nodes or (taps and not
+                    (_search(nodes) or _street_label(nodes))))):
+                # After a tap, the destination can extend beyond the upper
+                # crop. Prefer a fresh wide image to a stale native tree.
+                for direct in ((False, True) if taps >= 3 else (False,)):
+                    try:
+                        wide = _read_text_region(
+                            phone, AttemptDeadline(min(18, deadline.remaining()),
+                            notice=outer.notice), stop, (.05, .95), direct_visual=direct)
+                        if _search(wide) or _street_label(wide) or _addresses(wide):
+                            nodes = wide
+                            if _search(wide) or _street_label(wide) or taps < 3:
+                                break
+                    except ToolError:
+                        if stop.is_set():
+                            raise
             if not nodes:
                 try:
                     nodes = _bounded_native(phone, AttemptDeadline(
@@ -449,7 +511,7 @@ def build_create_address_detail_steps(phone, state):
                 raise ToolError(f'b{number}: trở về xác minh tài khoản; giữ bước máy này')
             target = None
             if number == 26:
-                if _search(nodes) or _form(nodes):
+                if _search(nodes) or _street_label(nodes):
                     state.create_address_completed.add(number); return
                 if _addresses(nodes) or _has(nodes, 'add a new address'):
                     target = _action(nodes, 'add a new address')
@@ -475,7 +537,7 @@ def build_create_address_detail_steps(phone, state):
                     target = None  # Let the save result arrive before retrying.
             if target is not None:
                 if taps >= 3:
-                    raise ToolError(f'b{number}: đã bấm ba lần mà màn chưa đổi; giữ bước máy này')
+                    raise ToolError(f'b{number}: đã thử bấm ba lần nhưng chưa xác nhận màn tiếp theo; giữ bước máy này')
                 _foreground(phone, deadline)
                 if number == 30:
                     state.create_address_submit_attempts += 1
@@ -486,7 +548,7 @@ def build_create_address_detail_steps(phone, state):
                     state.create_address_completed.add(27)
                     return
                 outer.recovering(f'b{number}: đã bấm, đang đọc lại để xác nhận')
-            wait_s = 1 if target is None else .25
+            wait_s = 1 if target is None or number == 26 else .25
             if stop.wait(wait_s):
                 raise ToolError('Đã dừng máy này')
         raise ToolError(f'b{number}: quá 2 phút chưa xác nhận được màn đích; giữ bước máy này')

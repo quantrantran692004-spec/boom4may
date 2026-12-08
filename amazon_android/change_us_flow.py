@@ -11,13 +11,14 @@ import re
 import time
 from pathlib import Path
 
-from .account_flow import (NAME_FIELD, OTP_FIELD, PHONE_FIELD, _button,
+from .account_flow import (NAME_FIELD, OTP_FIELD, PHONE_FIELD, _button, screen,
                            _check_summary, _field, _form_action, _has,
-                           _national_phone, _tap_input, _text, _type_field,
+                           _national_phone, _tap_input, _text, _type_field, _type_name_field,
                            _visible)
 from .cloud import cloud_adb, cloud_screenshot
 from .core import ToolError
-from .marketplace_flow import (_country_card, _en_button, _foreground, _is_account_tab,
+from .marketplace_flow import (PERSON_TO_EN_WAIT_SECONDS, _country_card, _en_button,
+                               _foreground, _is_account_tab,
                                _one, _read, _resolve, _scroll_country, _size, _us_row,
                                _us_selected, _pause, _tap_for_transition)
 from .marketplace_flow import marketplace_screen
@@ -213,6 +214,85 @@ def _after_back(phone, outer, stop):
     raise _StepBlocked('Chưa xác nhận màn passkey sau Back; giữ máy để Tiếp tục')
 
 
+def resume_change_us_index(phone, steps, current, deadline, stop, state, job):
+    """Adopt a known screen after the user repairs this phone manually."""
+    state.resume_sms_needs_code = False
+    number = int(steps[current].name.split(' ', 1)[0][1:])
+    if number >= 15:
+        nodes = _raw_nodes(phone, deadline, stop)
+    else:
+        try:
+            nodes = _read(phone, deadline, stop, visual=True)
+        except ToolError:
+            if stop.is_set():
+                raise
+            nodes = _raw_nodes(phone, deadline, stop)
+    kind = screen(nodes)
+    target_number = None
+    if _google_sheet(nodes):
+        state.early_us_create_sent = True
+        target_number = 16
+    elif _passkey_page(nodes):
+        state.early_us_create_sent = True
+        target_number = 17
+    elif kind == 'SMS':
+        if job.account is None:
+            return current
+        _check_summary(nodes, job)
+        field = _resolve(lambda items: _field(items, OTP_FIELD), nodes)
+        code = field.get('text', '') if field else ''
+        if re.fullmatch(r'[0-9]{6}', code):
+            state.code = code
+            target_number = 15
+        else:
+            target_number = 14
+            state.resume_sms_needs_code = not state.code
+        state.early_us_name_continue_sent = True
+    elif kind == 'CREATE_FORM':
+        if job.account is not None:
+            _check_summary(nodes, job)
+        target_number = 13
+        state.early_us_proceed_sent = True
+    elif kind == 'NEW_ACCOUNT':
+        if job.account is not None:
+            _check_summary(nodes, job)
+        target_number = 11
+        state.early_us_phone_continue_sent = True
+    elif kind == 'IDENTIFIER':
+        target_number = 9
+        field = _resolve(lambda items: _field(items, PHONE_FIELD), nodes)
+        digits = re.sub(r'\D', '', field.get('text', '')) if field else ''
+        if job.account is not None and digits in {_national_phone(job), '1' + _national_phone(job)}:
+            target_number = 10
+    elif kind == 'MARKET_SETTINGS':
+        if _us_selected(nodes):
+            state.early_us_selected_sent = True
+            target_number = 7
+        else:
+            target_number = 4
+    elif kind == 'MARKET_COUNTRIES':
+        target_number = 6 if _resolve(_us_row, nodes) is not None else 5
+    elif kind == 'ACCOUNT' and number <= 3 and _resolve(_en_button, nodes) is not None:
+        target_number = 3
+    if target_number is None:
+        return current
+    target = next((i for i, step in enumerate(steps)
+                   if step.name.startswith(f'b{target_number} ')), current)
+    if target < current:
+        if target_number <= 6:
+            state.early_us_selected_sent = False
+        if target_number <= 7:
+            state.early_us_done_sent = False
+            state.early_us_person_tapped_at = None
+        if target_number <= 10:
+            state.early_us_phone_continue_sent = False
+        if target_number <= 11:
+            state.early_us_proceed_sent = False
+        if target_number <= 13:
+            state.early_us_name_continue_sent = False
+    return target
+
+
 def build_change_us_steps(phone, state, on_otp=lambda _code: None,
                           on_status=lambda _status: None):
     """Build the independent b1–b17 path for one phone."""
@@ -251,8 +331,17 @@ def build_change_us_steps(phone, state, on_otp=lambda _code: None,
         cloud_adb(phone, 'shell', 'input', 'tap', str(round(width * .375)),
                   str(round(height * .925)),
                   timeout=max(1, math.ceil(min(6, deadline.remaining()))))
+        state.early_us_initial_person_tapped_at = time.monotonic()
 
     def b3(job, outer, stop):
+        tapped_at = state.early_us_initial_person_tapped_at
+        if tapped_at is None:
+            # A session started with older code may already be paused at b3.
+            tapped_at = state.early_us_initial_person_tapped_at = time.monotonic()
+        remaining = tapped_at + PERSON_TO_EN_WAIT_SECONDS - time.monotonic()
+        if remaining > 0:
+            outer.recovering('b3: chờ đủ 10 giây sau khi bấm hình người rồi tìm EN')
+            _pause(stop, remaining)
         target, _, deadline = _wait_target(phone, outer, stop,
             lambda ns: _resolve(_en_button, ns), 'cờ/EN')
         _foreground(phone, deadline)
@@ -414,11 +503,9 @@ def build_change_us_steps(phone, state, on_otp=lambda _code: None,
         target, nodes, deadline = _wait_target(phone, outer, stop,
             field_target(NAME_FIELD), 'ô First and last name')
         _check_summary(nodes, job)
-        nodes = _type_field(phone, NAME_FIELD, data.full_name,
-                            deadline, stop, nodes=nodes)
+        nodes = _type_name_field(phone, data.full_name,
+                                 deadline, stop, nodes=nodes, state=state)
         field = _field(nodes, NAME_FIELD)
-        if field.get('text', '') != data.full_name:
-            raise _StepBlocked('Chưa xác nhận đúng tên của máy này trên form')
         button = _form_action(phone, nodes, 'Continue', field, deadline)
         _foreground(phone, deadline)
         state.early_us_name_continue_sent = True

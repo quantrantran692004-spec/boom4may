@@ -34,6 +34,27 @@ class PhoneWindowLayoutTests(unittest.TestCase):
         self.assertIsNone(layout._row_if_fits(
             (0, 0, 1536, 816), [(382, 767)] * 4 + [(988, 754)]))
 
+    def test_morelogin_viewers_are_shown_and_tiled_without_other_apps(self):
+        titles = {1: 'q1', 2: 'q2', 3: 'q3', 4: 'MoreLogin'}
+        shown, moved = [], []
+        gui = SimpleNamespace(EnumWindows=lambda cb, extra: [cb(i, extra) for i in titles],
+                              GetWindowText=titles.__getitem__,
+                              GetWindowRect=lambda h: (0, 0, 320, 580),
+                              ShowWindow=lambda h, flag: shown.append(h),
+                              SetWindowPos=lambda h, *args: moved.append(h))
+        api = SimpleNamespace(MonitorFromWindow=lambda h, flag: 1,
+                              GetMonitorInfo=lambda m: {'Work': (0, 0, 1536, 816)})
+        con = SimpleNamespace(MONITOR_DEFAULTTONEAREST=1, SWP_NOACTIVATE=1,
+                              SWP_NOZORDER=2, SWP_NOOWNERZORDER=4,
+                              SWP_ASYNCWINDOWPOS=8, SW_SHOWNOACTIVATE=4)
+        proc = SimpleNamespace(GetWindowThreadProcessId=lambda h: (0, h))
+        with patch.dict(sys.modules, {'win32api': api, 'win32con': con, 'win32gui': gui, 'win32process': proc}), \
+             patch.object(layout.psutil, 'Process', side_effect=lambda pid: SimpleNamespace(
+                 exe=lambda: 'other.exe' if pid == 3 else 'morelogin.exe')):
+            layout.arrange_on_open(2, 'morelogin.exe', morelogin=True)
+        self.assertEqual(shown, [1, 2])
+        self.assertEqual(moved, [1, 2])
+
     def test_new_viewer_arranges_matching_windows_once_without_focus(self):
         titles = {3: 'q3 - ACN3', 4: 'q4 - ACN4', 5: 'q5 - ACN5',
                   6: 'q6 - ACN6', 9: 'Swarmote Profiles', 10: 'q9 - ACN9',

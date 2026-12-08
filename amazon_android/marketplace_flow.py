@@ -22,6 +22,7 @@ COUNTRIES = {'australia', 'belgium (belgique)', 'canada', 'germany (deutschland)
              'united states', 'japan (日本)', 'brazil (brasil)', 'mexico (méxico)',
              'poland (polska)'}
 AUTH = {'SMS', 'WHATSAPP', 'IDENTIFIER', 'COUNTRY', 'CREATE_FORM', 'NEW_ACCOUNT'}
+PERSON_TO_EN_WAIT_SECONDS = 10
 
 
 def marketplace_screen(nodes):
@@ -376,11 +377,13 @@ def build_marketplace_steps(phone, state):
         if number == 17:
             # Keep the viewing interval from b16's person-tab tap across Stop/Resume.
             tapped_at = state.marketplace_person_tapped_at
-            if tapped_at is not None:
-                remaining = tapped_at + 10 - time.monotonic()
-                if remaining > 0:
-                    outer.recovering('b17: chờ đủ 10 giây sau tab hình người rồi bấm EN')
-                    _pause(stop, remaining)
+            if tapped_at is None:
+                # Older sessions can resume at b17 without the b16 tap marker.
+                tapped_at = state.marketplace_person_tapped_at = time.monotonic()
+            remaining = tapped_at + PERSON_TO_EN_WAIT_SECONDS - time.monotonic()
+            if remaining > 0:
+                outer.recovering('b17: chờ đủ 10 giây sau tab hình người rồi bấm EN')
+                _pause(stop, remaining)
             # EN alone is the target; do not require an Account page layout.
             try:
                 en_nodes = _read_text_region(phone, deadline, stop, (.08, .25))

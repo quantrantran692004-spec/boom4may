@@ -420,6 +420,17 @@ def _proxy_test_country(controls) -> str | None:
     return values[0] if len(distinct) == 1 else None
 
 
+def _proxy_country_kind(country: str) -> str | None:
+    """Recognize only the allowed proxy countries from Swarmote's result."""
+    value = ' '.join(country.casefold().split())
+    if value in {'united states (us)', 'united states', 'us', 'usa',
+                 'united states of america'}:
+        return 'US'
+    if value in {'singapore (sg)', 'singapore', 'sg', 'republic of singapore'}:
+        return 'SG'
+    return None
+
+
 def _close_prior_profile_form(window, *, stop=None) -> bool:
     """Discard any prior form before testing a new proxy."""
     if not _profile_form_open(window):
@@ -511,13 +522,13 @@ def _create_profile_form(name: str, proxy: ProxyConfig, window=None, *, stop=Non
                         continue
                     raise ProfileCountryUnknown(
                         "Swarmote Test Passed nhưng không đọc được Country; chưa tạo Profile")
-                if country.casefold() not in {
-                        'united states (us)', 'united states', 'us', 'usa',
-                        'united states of america'}:
+                country_kind = _proxy_country_kind(country)
+                if country_kind is None:
                     raise ProxyTestFailed(
-                        f"IP proxy không thuộc US (Country: {country}); chưa tạo Profile")
+                        f"IP proxy không thuộc US hoặc Singapore (Country: {country}); chưa tạo Profile")
                 try:
-                    postal_prefix = _proxy_postal_prefix(controls)
+                    postal_prefix = (_proxy_postal_prefix(controls)
+                                     if country_kind == 'US' else None)
                 except Exception:
                     postal_prefix = None  # The address flow can use its old fallback.
                 break
@@ -896,6 +907,7 @@ def show_apps(name: str, device_id: str | None = None, *, stop=None, progress=No
     if not device_id:
         raise ToolError(f"{name}: chưa có Device ID để mở Apps")
     window = _phone_window(name, device_id, seconds=60, stop=stop, progress=progress)
+    _check_stop(stop)
     until = time.monotonic() + 120
     last_seen = "chưa có nút Apps"
     report = _progress_reporter(progress, "Đang mở Apps / App Store")

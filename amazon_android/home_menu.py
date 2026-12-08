@@ -43,7 +43,7 @@ def _confirm_menu_fallback(phone, seconds, stop):
         return False
 
 
-def _nodes(phone: CloudPhone, *, stop=None, until=None) -> list[dict[str, str]]:
+def _nodes(phone: CloudPhone, *, stop=None, until=None, allow_notification_prompt=False) -> list[dict[str, str]]:
     def budget():
         if stop is not None and stop.is_set():
             raise ToolError('Đã dừng chuẩn bị máy')
@@ -72,7 +72,8 @@ def _nodes(phone: CloudPhone, *, stop=None, until=None) -> list[dict[str, str]]:
                 continue
             result = cloud_adb(phone, "shell", "cat", path, timeout=budget(), check=False)
             nodes = [node.attrib for node in ET.fromstring(result.stdout).iter("node")]
-            if not any(node.get("package") == AMAZON_PACKAGE for node in nodes):
+            if not any(node.get("package") == AMAZON_PACKAGE for node in nodes) and not (
+                    allow_notification_prompt and _notification_allow_button(nodes)):
                 last_error = "Màn hình trước chưa phải Amazon Shopping"
                 if attempt < 2:
                     time.sleep(0.3)
@@ -96,7 +97,23 @@ def _tap(phone: CloudPhone, node: dict[str, str]) -> None:
               str((x1 + x2) // 2), str((y1 + y2) // 2))
 
 
-def open_home_menu(phone: CloudPhone, timeout: int = 45, *, stop=None) -> dict:
+def _notification_allow_button(nodes):
+    """Find the Android system notification prompt for Amazon only."""
+    system_nodes = [n for n in nodes if n.get('package', '').endswith('.permissioncontroller')]
+    texts = ' '.join(n.get('text', '') for n in system_nodes).casefold()
+    if 'amazon shopping' not in texts or 'notification' not in texts:
+        return None
+    # Prefer the system's actual button when Android also exposes a child
+    # text node with the same label.
+    buttons = [n for n in system_nodes if
+               n.get('resource-id', '').endswith(':id/permission_allow_button')]
+    matches = buttons or [n for n in system_nodes if
+                          n.get('text', '').strip().casefold() == 'allow']
+    by_bounds = {n.get('bounds'): n for n in matches if BOUNDS.fullmatch(n.get('bounds', ''))}
+    return next(iter(by_bounds.values())) if len(by_bounds) == 1 else None
+
+
+def open_home_menu(phone: CloudPhone, timeout: int = 45, *, stop=None, allow_notification_prompt=False) -> dict:
     """Reach Amazon's Browse menu, with no account data entered."""
     deadline = time.monotonic() + timeout
     backed_out = False
@@ -109,12 +126,23 @@ def open_home_menu(phone: CloudPhone, timeout: int = 45, *, stop=None) -> dict:
         if stop is not None and stop.is_set():
             raise ToolError('Đã dừng chuẩn bị máy')
         try:
-            nodes = _nodes(phone, stop=stop, until=deadline)
+            if allow_notification_prompt:
+                nodes = _nodes(phone, stop=stop, until=deadline, allow_notification_prompt=True)
+            else:
+                nodes = _nodes(phone, stop=stop, until=deadline)
         except MenuReadUnavailable:
             time.sleep(min(0.3, max(0, deadline - time.monotonic())))
             continue
         if stop is not None and stop.is_set():
             raise ToolError('Đã dừng chuẩn bị máy')
+        prompt = _notification_allow_button(nodes) if allow_notification_prompt else None
+        if prompt:
+            _tap(phone, prompt)
+            if stop is None:
+                time.sleep(0.5)
+            else:
+                stop.wait(0.5)
+            continue
         labels = {node.get("text", "") for node in nodes}
         if ("Authentication required" in labels or
                 "Verify mobile number" in labels or

@@ -1,4 +1,5 @@
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -94,6 +95,44 @@ class ProfileRegistryTests(unittest.TestCase):
             with self.assertRaises(ProfileLookupError):
                 registry.reserve("a", 0, broken)
             self.assertIsNone(registry.get("a", 0))
+
+    def test_slow_external_lookup_does_not_block_gui_registry_reads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            registry = ProfileRegistry(Path(directory) / "profiles.json", persistent=False)
+            lookup_started = threading.Event()
+            allow_lookup = threading.Event()
+            read_done = threading.Event()
+            errors = []
+
+            def slow_lookup(name):
+                lookup_started.set()
+                if not allow_lookup.wait(6):
+                    raise TimeoutError("test lookup was not released")
+                raise ProfileNotFound(name)
+
+            def reserve():
+                try:
+                    registry.reserve("batch", 0, slow_lookup)
+                except Exception as exc:
+                    errors.append(exc)
+
+            def read():
+                registry.get("batch", 0)
+                read_done.set()
+
+            worker = threading.Thread(target=reserve, daemon=True)
+            reader = threading.Thread(target=read, daemon=True)
+            worker.start()
+            self.assertTrue(lookup_started.wait(3))
+            reader.start()
+            try:
+                self.assertTrue(read_done.wait(2), "GUI read waited for Swarmote UI Automation")
+            finally:
+                allow_lookup.set()
+                worker.join(7)
+                reader.join(7)
+            self.assertFalse(errors)
+            self.assertEqual(registry.get("batch", 0)["name"], "q1")
 
     def test_failed_before_create_reuses_name_in_next_batch(self):
         with tempfile.TemporaryDirectory() as directory:

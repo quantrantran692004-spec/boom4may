@@ -6,6 +6,8 @@ from amazon_android.cloud import CloudPhone
 from amazon_android.core import AMAZON_PACKAGE
 from amazon_android.post_menu import AttemptDeadline
 import threading
+import sys
+from types import SimpleNamespace
 
 
 MENU = f'<hierarchy><node package="{AMAZON_PACKAGE}" text="Shop by category" /></hierarchy>'
@@ -47,6 +49,28 @@ class UiBackendTests(unittest.TestCase):
             self.assertIsNone(ui.read_tree(self.phone))
         socket.assert_not_called()
 
+    def test_morelogin_relay_uses_fast_reader_only_for_exact_owner_and_port(self):
+        phone = CloudPhone('127.0.0.1:5001', relay_owner_pid=123)
+        conn = SimpleNamespace(status=ui.psutil.CONN_LISTEN,
+                               laddr=SimpleNamespace(ip='127.0.0.1', port=5001), pid=123)
+        client = Mock()
+        client.device_list.return_value = [SimpleNamespace(serial=phone.serial)]
+        device = Mock()
+        modules = {'adbutils': SimpleNamespace(AdbClient=Mock(return_value=client)),
+                   'uiautomator2': SimpleNamespace(connect=Mock(return_value=device))}
+        with patch.object(ui, 'swarmote_tunnel_owner', return_value=False), \
+             patch.object(ui.psutil, 'net_connections', return_value=[conn]), \
+             patch('socket.create_connection'), patch.object(ui, 'swarmote_adb_path', return_value='adb.exe'), \
+             patch.dict(sys.modules, modules):
+            self.assertIs(ui._connect(phone), device)
+            client.device.assert_called_once_with(serial=phone.serial)
+        conn.pid = 124
+        with patch.object(ui, 'swarmote_tunnel_owner', return_value=False), \
+             patch.object(ui.psutil, 'net_connections', return_value=[conn]), \
+             patch('socket.create_connection') as socket:
+            self.assertIsNone(ui.read_tree(phone))
+            socket.assert_not_called()
+
     def test_fast_hierarchy_does_not_also_run_cli_dump_or_ocr(self):
         with patch.object(ui, 'read_tree', return_value=MENU), \
              patch.object(flow, 'cloud_adb') as adb, \
@@ -54,6 +78,16 @@ class UiBackendTests(unittest.TestCase):
             nodes = flow._read_nodes(self.phone, AttemptDeadline(180), threading.Event())
         self.assertEqual(flow.screen(nodes), 'MENU')
         adb.assert_not_called(); ocr.assert_not_called()
+
+    def test_morelogin_isolated_reader_can_warm_up_with_35_second_budget(self):
+        phone = CloudPhone('127.0.0.1:5001', relay_owner_pid=123)
+        with patch.object(ui, 'ready', return_value=False), \
+             patch.object(ui, 'read_tree', return_value=MENU) as fast, \
+             patch.object(flow, 'cloud_adb') as adb:
+            nodes = flow._read_hierarchy(phone, AttemptDeadline(35), threading.Event())
+        self.assertEqual(flow.screen(nodes), 'MENU')
+        fast.assert_called_once_with(phone)
+        adb.assert_not_called()
 
     def _ready_device(self):
         device = Mock()

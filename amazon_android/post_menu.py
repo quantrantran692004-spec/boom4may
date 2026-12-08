@@ -16,11 +16,15 @@ from typing import Callable
 from .cloud import CloudPhone, cloud_adb
 from .core import ToolError
 from .runner import RunJob
-from .settings import WEB_FLOW_MODES
+from .settings import CHANGE_US_FROM_START, WEB_FLOW_MODES
 
 
 class RecoverableStepError(ToolError):
     """Observation/locator failure eligible for a checked, same-step retry."""
+
+
+class _MoreLoginB7ReadStop(ToolError):
+    terminal = True
 
 
 class _CombinedStop:
@@ -90,6 +94,8 @@ class RegistrationState:
     code: str = field(default="", repr=False)
     create_pressed: bool = False
     create_flow_seen: bool = False
+    name_input_value: str = field(default="", repr=False)
+    name_password_input: str = field(default="", repr=False)
     login_jump_seen: bool = False
     login_otp_input_attempted: bool = False
     login_otp_confirmed: bool = False
@@ -110,6 +116,27 @@ class RegistrationState:
     flow_mode: str = "auto"
     login_followup: str = "none"
     pause_before_b13: bool = False
+    two_fa_enabled: bool = False
+    two_fa_setup_skip: bool | None = None
+    two_fa_setup_done: set[int] = field(default_factory=set, repr=False)
+    two_fa_setup_sent: set[int] = field(default_factory=set, repr=False)
+    two_fa_orders_recovery: str = ''
+    two_fa_history_recovery: str = ''
+    two_fa_passkey_recovery: str = ''
+    two_fa_security_sms_requested_at: float | None = None
+    two_fa_security_sms_code: str = field(default='', repr=False)
+    two_fa_security_sms_sent: bool = False
+    two_fa_security_sms_input_done: bool = False
+    two_fa_security_sms_submit_sent: bool = False
+    two_fa_secret: str = field(default="", repr=False)
+    two_fa_qr_secret: str = field(default="", repr=False)
+    two_fa_secret_published: bool = False
+    two_fa_password_sent: bool = False
+    two_fa_password_input_done: bool = False
+    two_fa_existing_password: bool = False
+    two_fa_otp_sent: bool = False
+    two_fa_otp_input_done: bool = False
+    two_fa_otp_period: int | None = None
     b13_pause_reached: bool = False
     prefix_attempted: set[str] = field(default_factory=set, repr=False)
     tail_view_until: dict[int, float] = field(default_factory=dict, repr=False)
@@ -126,6 +153,7 @@ class RegistrationState:
     marketplace_done_attempts: int = 0
     marketplace_done_at: float | None = None
     early_us_menu_until: float | None = None
+    early_us_initial_person_tapped_at: float | None = None
     early_us_selected_sent: bool = False
     early_us_done_sent: bool = False
     early_us_person_tapped_at: float | None = None
@@ -138,6 +166,8 @@ class RegistrationState:
     early_us_passkey_sent: bool = False
     create_address_completed: set[int] = field(default_factory=set, repr=False)
     create_address_wait_until: dict[int, float] = field(default_factory=dict, repr=False)
+    create_address_account_taps: int = 0
+    create_address_account_tapped_at: float | None = None
     create_address_prefix: str | None = field(default=None, repr=False)
     create_address_proxy_prefix: str | None = field(default=None, repr=False)
     create_address_prefix_sent: bool = False
@@ -153,6 +183,9 @@ class RegistrationState:
     reload_card_fields_sent: set[int] = field(default_factory=set, repr=False)
     country_reverse_started: bool = False
     country_reverse_swipes: int = 0
+    morelogin_country_fallback: bool = False
+    morelogin_b7_continue_sent: bool = False
+    morelogin_b7_continue_attempts: int = 0
     web_sms_requested_at: float | None = None
     web_create_sent: bool = False
     web_browse_home_ready: bool = False
@@ -184,6 +217,7 @@ class RegistrationState:
     web_address_return_scrolls: int = 0
     web_address_prefix_sent: bool = False
     web_address_suggestion_sent: bool = False
+    resume_sms_needs_code: bool = field(default=False, repr=False)
 
 
 @dataclass
@@ -282,8 +316,17 @@ class PostMenuSession:
                     if target < 0 or target >= len(steps) or len(replacement) != len(steps):
                         raise ValueError("Invalid resume step")
                     if (target > self.next_step and
-                            self.registration.flow_mode not in WEB_FLOW_MODES and any(not (
+                            self.registration.flow_mode not in {*WEB_FLOW_MODES, CHANGE_US_FROM_START} and any(not (
+                            (re.match(r"b[123]\s", step.name) and
+                             int(step.name.split(' ', 1)[0][1:]) in
+                             self.registration.prefix_completed) or
                             re.match(r"b(?:[4-9]|10|11)[a-z]?(?:\s|$)", step.name) or
+                            (re.match(r"b(?:12|13|14|15)\s", step.name) and
+                             int(step.name.split(' ', 1)[0][1:]) in
+                             self.registration.tail_completed) or
+                            (re.match(r"b(?:1[6-9]|2[0-2])\s", step.name) and
+                             int(step.name.split(' ', 1)[0][1:]) in
+                             self.registration.marketplace_completed) or
                             (self.registration.flow_mode == 'create' or
                              self.registration.flow_mode == 'login' and
                              self.registration.login_followup != 'none') and re.match(
@@ -337,15 +380,21 @@ class PostMenuSession:
                         if step.within_attempt:
                             deadline.remaining()
                         break
-                    except RecoverableStepError:
+                    except RecoverableStepError as exc:
                         if pause_if_requested():
                             return
-                        # b1–b9 actions re-read Android before acting and check
-                        # the resulting state. SMS/OTP/Create are not replayed here.
-                        retryable = bool(re.fullmatch(r'b[1-9][a-z]?', step.name.split(' ', 1)[0]))
+                        # These actions re-read the screen before acting. Random
+                        # tail visits also preserve completed taps across retries.
+                        step_id = step.name.split(' ', 1)[0]
+                        retryable = (bool(re.fullmatch(r'b[1-9][a-z]?', step_id)) or
+                                     step_id in {'b13', 'b14', 'b15', 'b24'})
                         if not retryable or stop.is_set():
                             raise
                         recoveries += 1
+                        if (self.registration.morelogin_country_fallback and step_id == 'b7'
+                                and recoveries >= 5):
+                            raise _MoreLoginB7ReadStop(
+                                f"Chưa tìm được Continue sau khi đọc lại 5 lần: {exc}") from exc
                         if recoveries == 1 or recoveries % 20 == 0:
                             emit(self.index,
                                  f"{step.name} · đang đợi màn hình rồi tự đọc lại ({recoveries})",
@@ -360,6 +409,8 @@ class PostMenuSession:
                     return
                 reason = str(exc) if isinstance(exc, ToolError) else type(exc).__name__
                 retryable = bool(re.fullmatch(r'b[1-9][a-z]?', step.name.split(' ', 1)[0]))
+                if self.registration.morelogin_country_fallback and step.name.startswith('b7 '):
+                    retryable = False  # Keep the actual reason and let this phone be repaired.
                 if retryable and not stop.is_set() and not getattr(exc, "terminal", False):
                     recoveries += 1
                     if recoveries == 1 or recoveries % 20 == 0:
@@ -371,8 +422,9 @@ class PostMenuSession:
                 with self._lock:
                     self.state = "PAUSED"
                     self.last_error = f"{step.name}: {reason}"
+                suffix = "" if getattr(exc, "awaiting_guidance", False) else " · sửa trên máy rồi bấm Tiếp tục"
                 emit(self.index,
-                     f"Dừng tại {step.name}: {reason} · sửa trên máy rồi bấm Tiếp tục",
+                     f"Dừng tại {step.name}: {reason}{suffix}",
                      "post_paused", self.profile_name)
                 return
             with self._lock:

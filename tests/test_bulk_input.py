@@ -30,7 +30,7 @@ class BulkInputTests(unittest.TestCase):
         window.selected = 0
         window.values = [{key: Value() for key in
                           ("host", "port", "username", "proxy_password",
-                           "phone", "amazon_password", "full_name", "card", "otp_url")}
+                           "phone", "amazon_password", "full_name", "card", "otp_url", "two_fa")}
                          for _ in range(12)]
         window.count = Value("1")
         window.proxy_reserve = ProxyReserve(window.draft.batch_id)
@@ -56,6 +56,37 @@ class BulkInputTests(unittest.TestCase):
             f"1202555{i:04d}\tPassword{i}!\tPerson {i}\t"
             f"https://apifc.net/smsrecord?token=example{i}"
             for i in range(start, stop))
+
+    def test_optional_two_fa_stays_with_each_account_and_job(self):
+        window = self.unlocked_window()
+        rows = (self.account_rows(1, 2) + "\tABCD 2345 EFGH\n" +
+                self.account_rows(2, 3) + "\n" +
+                self.account_rows(3, 4) + "\t654321")
+        records = parse_bulk_payload(rows)[1]
+        self.assertEqual([record.two_fa for record in records],
+                         ["ABCD 2345 EFGH", "", "654321"])
+        self.assertNotIn("ABCD 2345 EFGH", repr(records[0]))
+        window._apply_bulk_text("account", rows)
+        self.assertEqual([row["two_fa"].get() for row in window.values[:3]],
+                         ["ABCD 2345 EFGH", "", "654321"])
+        self.assertEqual(window._account_for_profile(0).two_fa, "ABCD 2345 EFGH")
+        self.assertEqual(window._account_for_profile(1).two_fa, "")
+        self.assertNotIn("ABCD 2345 EFGH", repr(window._account_for_profile(0)))
+
+    def test_two_fa_can_be_updated_in_a_cumulative_paste(self):
+        window = self.unlocked_window()
+        window._apply_bulk_text("account", self.account_rows(1, 3))
+        window._apply_bulk_text("account", self.account_rows(1, 2) + "\tNEWSECRET")
+        self.assertEqual(window.values[0]["two_fa"].get(), "NEWSECRET")
+        self.assertEqual(window.values[1]["two_fa"].get(), "")
+        window._apply_bulk_text("account", self.account_rows(1, 3))
+        self.assertEqual(window.values[0]["two_fa"].get(), "NEWSECRET")
+
+    def test_markdown_optional_two_fa_after_url(self):
+        url = "https://apifc.net/smsrecord?token=fixture"
+        rows = parse_records(f"| 12025550123 | Pass! | Name | | [{url}]({url}) | ABCD2345 |",
+                             account_table=True)
+        self.assertEqual(rows[0].two_fa, "ABCD2345")
 
     def locked_window(self):
         window = Window.__new__(Window)
@@ -89,7 +120,7 @@ class BulkInputTests(unittest.TestCase):
                 "phone": Value(account.phone),
                 "amazon_password": Value(account.password),
                 "full_name": Value(account.full_name),
-                "card": Value(""), "otp_url": Value(account.otp_url),
+                "card": Value(""), "otp_url": Value(account.otp_url), "two_fa": Value(""),
                 "profile_name": Value(f"q{index + 1}"),
             })
         window.proxy_line = Mock()
@@ -414,14 +445,14 @@ class BulkInputTests(unittest.TestCase):
         self.assertEqual([row["otp_url"].get() for row in window.values], before)
         self.assertEqual(window.draft.account_count, 7)
 
-    def test_conflicting_existing_account_is_rejected_without_changes(self):
+    def test_changed_existing_account_updates_unstarted_row_and_adds_next(self):
         window = self.unlocked_window()
         window._apply_bulk_text("account", self.account_rows(1, 8))
-        before = [row["otp_url"].get() for row in window.values]
         conflict = self.account_rows(7, 8).replace("Person 7", "Different Person")
         window._apply_bulk_text("account", conflict + "\n" + self.account_rows(8, 9))
-        self.assertEqual([row["otp_url"].get() for row in window.values], before)
-        self.assertEqual(window.draft.account_count, 7)
+        self.assertEqual(window.values[6]["full_name"].get(), "Different Person")
+        self.assertEqual(window.values[7]["full_name"].get(), "Person 8")
+        self.assertEqual(window.draft.account_count, 8)
 
     def test_repeated_proxy_paste_does_not_fill_new_machines_with_old_proxy(self):
         window = self.unlocked_window()
@@ -455,6 +486,20 @@ class BulkInputTests(unittest.TestCase):
         self.assertEqual(len(window.proxy_reserve), 3)
         window._apply_bulk_text("spare", self.proxy_rows(13, 16))
         self.assertEqual(len(window.proxy_reserve), 3)
+
+    def test_spare_clipboard_ignores_blank_separator_lines(self):
+        window = self.unlocked_window()
+        window._apply_bulk_text("spare", self.proxy_rows(12, 13))
+        window.root.clipboard_get.return_value = (
+            "proxy13.example:1001:user:pass13\r\n \t\r\n"
+            "proxy14.example:1001:user:pass14\r\n\t")
+
+        window._paste_from_clipboard("spare")
+
+        self.assertEqual([proxy.host for proxy in window.proxy_reserve.snapshot()],
+                         ["proxy12.example", "proxy13.example", "proxy14.example"])
+        self.assertTrue(all(not row["host"].get() for row in window.values))
+        window.bulk_boxes["spare"].delete.assert_called_with(0, "end")
 
     def test_dedicated_spare_rejects_account_text_without_mutating_pool(self):
         window = self.unlocked_window()
@@ -565,7 +610,7 @@ class BulkInputTests(unittest.TestCase):
         window.count.get.return_value = "12"
         window.draft = BatchDraft()
         window.draft.locked = True
-        keys = ("full_name", "phone", "amazon_password", "card", "otp_url")
+        keys = ("full_name", "phone", "amazon_password", "card", "otp_url", "two_fa")
         window.values = [{key: object() for key in keys} for _ in range(12)]
         window.detail_entries = {key: Mock() for key in keys}
         window.detail_title = Mock()
@@ -602,7 +647,7 @@ class BulkInputTests(unittest.TestCase):
         values = {"host": "proxy.example", "port": "1001", "username": "user",
                   "proxy_password": "secret", "phone": "12025550123",
                   "full_name": "First", "amazon_password": "a", "card": "",
-                  "otp_url": "https://apifc.net/smsrecord?token=synthetic-short"}
+                  "otp_url": "https://apifc.net/smsrecord?token=synthetic-short", "two_fa": ""}
         window.values = [{key: Value(value) for key, value in values.items()}]
         for size in range(1, 9):
             password = "a" * size
@@ -729,7 +774,7 @@ class BulkInputTests(unittest.TestCase):
         window = Window.__new__(Window)
         window.draft = BatchDraft()
         window.values = [{key: Value() for key in
-                          ("phone", "amazon_password", "full_name", "card", "otp_url")}
+                          ("phone", "amazon_password", "full_name", "card", "otp_url", "two_fa")}
                          for _ in range(12)]
         window.count = Mock(get=Mock(return_value="1"))
         window.otp_status = ["Chưa yêu cầu mã" for _ in range(12)]
@@ -824,7 +869,7 @@ class BulkInputTests(unittest.TestCase):
         url = "https://apifc.net/smsrecord?token=synthetic"
         rows = parse_records(
             f"12025550123\tExample456!\tFirst\t4000000000000001|13|2030\tignored\t"
-            f"https://other.test/wrong\t{url}",
+            f"unrelated note\t{url}",
             account_table=True)
         self.assertEqual((rows[0].phone, rows[0].card, rows[0].otp_url),
                          ("12025550123", "", url))
@@ -845,7 +890,7 @@ class BulkInputTests(unittest.TestCase):
         window.draft = BatchDraft()
         window.values = [{key: Value() for key in
                           ("host", "port", "username", "proxy_password", "phone",
-                           "amazon_password", "full_name", "card", "otp_url")}
+                           "amazon_password", "full_name", "card", "otp_url", "two_fa")}
                          for _ in range(12)]
         window.count = Mock(get=Mock(return_value="1"))
         window.otp_status = ["Chưa yêu cầu mã" for _ in range(12)]
@@ -873,7 +918,7 @@ class BulkInputTests(unittest.TestCase):
         first = "https://apifc.net/smsrecord?token=first"
         second = "https://apifc.net/smsrecord?token=second"
         pasted = (f"12025550123\tExample456!\tFirst\t{first}\n"
-                  "12025550124\tExample456!\tBroken\thttps://other.test/wrong\n"
+                  "12025550124\tExample456!\tBroken\tnot-a-url\n"
                   f"12025550125\tExample456!\tSecond\t{second}\n"
                   f"12025550126\tExample456!\tDuplicate\t{first}")
         proxies, accounts = parse_bulk_payload(pasted)

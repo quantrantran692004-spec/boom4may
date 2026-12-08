@@ -24,9 +24,9 @@ def current(serial):
     return reader
 
 
-def _serve(connection, serial):
+def _serve(connection, serial, relay_owner_pid=None):
     from .cloud import CloudPhone
-    from .account_flow import _read_nodes_once, _read_visual_nodes
+    from .account_flow import _read_hierarchy, _read_nodes_once, _read_visual_nodes
     from .post_menu import AttemptDeadline
     from . import ui_backend
     from . import vision
@@ -34,7 +34,7 @@ def _serve(connection, serial):
     # This process serves only one phone, sequentially; one resident OCR model.
     vision._ocr_slots = queue.Queue()
     vision._ocr_slots.put(0)
-    phone = CloudPhone(serial)
+    phone = CloudPhone(serial, relay_owner_pid=relay_owner_pid)
     visual_until = {}
     try:
         while True:
@@ -43,6 +43,9 @@ def _serve(connection, serial):
                 if operation == 'read':
                     deadline = AttemptDeadline(budget, visual_until=visual_until)
                     result = _read_nodes_once(phone, deadline, threading.Event())
+                elif operation == 'hierarchy':
+                    deadline = AttemptDeadline(budget, visual_until=visual_until)
+                    result = _read_hierarchy(phone, deadline, threading.Event())
                 elif operation == 'visual':
                     deadline = AttemptDeadline(budget, visual_until=visual_until)
                     result = _read_visual_nodes(phone, deadline, threading.Event())
@@ -69,11 +72,12 @@ def _serve(connection, serial):
 
 
 class PhoneReader:
-    def __init__(self, serial, *, target=_serve):
+    def __init__(self, serial, *, target=_serve, relay_owner_pid=None):
         from .cloud import CloudPhone
         CloudPhone(serial)
         self.serial = serial
         self.target = target
+        self.relay_owner_pid = relay_owner_pid
         self.process = None
         self.connection = None
         self.sequence = 0
@@ -105,7 +109,9 @@ class PhoneReader:
             if self.process is None:
                 context = multiprocessing.get_context('spawn')
                 self.connection, child = context.Pipe()
-                self.process = context.Process(target=self.target, args=(child, self.serial),
+                args = ((child, self.serial, self.relay_owner_pid) if self.relay_owner_pid is not None
+                        else (child, self.serial))
+                self.process = context.Process(target=self.target, args=args,
                                                daemon=True, name='phone-reader')
                 try:
                     self.process.start()
@@ -137,10 +143,10 @@ class PhoneReader:
 
 
 @contextmanager
-def phone_reader(serial, stop=None):
+def phone_reader(serial, stop=None, *, relay_owner_pid=None):
     if getattr(_local, 'reader', None) is not None:
         raise ToolError('Máy đã có bộ đọc đang hoạt động trên luồng này')
-    reader = PhoneReader(serial)
+    reader = PhoneReader(serial, relay_owner_pid=relay_owner_pid)
     with _owners_lock:
         if serial in _owners:
             raise ToolError('Serial này đã được một máy khác sử dụng; chưa chạy luồng trùng')

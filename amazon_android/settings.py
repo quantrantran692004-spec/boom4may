@@ -23,6 +23,8 @@ class AppSettings:
     account_flow_mode: str = "create"
     login_followup: str = "none"
     pause_before_b13: bool = False
+    two_fa_enabled: bool = False
+    morelogin_enabled: bool = False
 
     def __post_init__(self) -> None:
         if not 1 <= self.start_group_size <= 12:
@@ -31,6 +33,10 @@ class AppSettings:
             raise ToolError("Tùy chọn ẩn cửa sổ tạo Profile không hợp lệ")
         if not isinstance(self.pause_before_b13, bool):
             raise ToolError("Tùy chọn dừng trước b13 không hợp lệ")
+        if not isinstance(self.two_fa_enabled, bool):
+            raise ToolError("Tùy chọn 2FA không hợp lệ")
+        if not isinstance(self.morelogin_enabled, bool):
+            raise ToolError("Tùy chọn MoreLogin không hợp lệ")
         if (not isinstance(self.account_flow_mode, str) or
                 self.account_flow_mode not in {"create", "login", CHANGE_US_FROM_START,
                                                *WEB_FLOW_MODES}):
@@ -56,7 +62,9 @@ def load_settings(path: Path | None = None) -> AppSettings:
                            data.get("hide_profile_creation", False),
                            data.get("account_flow_mode", "create"),
                            data.get("login_followup", "none"),
-                           data.get("pause_before_b13", False))
+                           data.get("pause_before_b13", False),
+                           data.get("two_fa_enabled", False),
+                           data.get("morelogin_enabled", False))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise ToolError("Không đọc được Settings; kiểm tra settings.json") from exc
 
@@ -72,6 +80,8 @@ def save_settings(settings: AppSettings, path: Path | None = None) -> None:
             "account_flow_mode": settings.account_flow_mode,
             "login_followup": settings.login_followup,
             "pause_before_b13": settings.pause_before_b13,
+            "two_fa_enabled": settings.two_fa_enabled,
+            "morelogin_enabled": settings.morelogin_enabled,
         }),
                         encoding="utf-8")
         os.replace(temp, target)

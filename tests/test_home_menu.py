@@ -8,6 +8,46 @@ from amazon_android.home_menu import _nodes, open_home_menu
 
 
 class HomeMenuTests(unittest.TestCase):
+    def test_morelogin_notification_prompt_allows_amazon_only(self):
+        phone = CloudPhone('127.0.0.1:12345')
+        system = 'com.google.android.permissioncontroller'
+        prompt = [{'package': system, 'text': 'Allow Amazon Shopping to send you notifications?'},
+                  {'package': system, 'text': 'ALLOW', 'resource-id': system + ':id/permission_allow_button', 'bounds': '[10,10][100,60]'}]
+        menu = [{'text': 'Shop by category', 'package': AMAZON_PACKAGE}]
+        with patch('amazon_android.home_menu._nodes', side_effect=[prompt, menu]), \
+             patch('amazon_android.home_menu._tap') as tap, \
+             patch('amazon_android.home_menu.time.sleep'):
+            self.assertEqual(open_home_menu(phone, allow_notification_prompt=True)['stage'], 'HOME_MENU_OPEN')
+        tap.assert_called_once_with(phone, prompt[1])
+
+    def test_notification_prompt_for_other_app_is_not_accepted(self):
+        from amazon_android.home_menu import _notification_allow_button
+        system = 'com.google.android.permissioncontroller'
+        nodes = [{'package': system, 'text': 'Allow Other App to send you notifications?'},
+                 {'package': system, 'text': 'ALLOW'}]
+        self.assertIsNone(_notification_allow_button(nodes))
+
+    def test_nodes_can_read_system_only_amazon_notification_dialog(self):
+        phone = CloudPhone('127.0.0.1:12345')
+        system = 'com.google.android.permissioncontroller'
+        xml = (f'<hierarchy><node package="{system}" text="Allow Amazon Shopping to send you notifications?" />'
+               f'<node package="{system}" text="ALLOW" resource-id="{system}:id/permission_allow_button" bounds="[10,10][100,60]" />'
+               '</hierarchy>')
+        outputs = [subprocess.CompletedProcess([], 0, 'dumped to: /sdcard/amazon_tool_menu.xml', ''),
+                   subprocess.CompletedProcess([], 0, xml, '')]
+        with patch('amazon_android.home_menu.cloud_adb', side_effect=outputs):
+            nodes = _nodes(phone, allow_notification_prompt=True)
+        self.assertEqual(nodes[1]['text'], 'ALLOW')
+
+    def test_notification_button_prefers_system_id_over_duplicate_text_child(self):
+        from amazon_android.home_menu import _notification_allow_button
+        system = 'com.google.android.permissioncontroller'
+        button = {'package': system, 'text': 'ALLOW', 'bounds': '[10,10][100,60]',
+                  'resource-id': system + ':id/permission_allow_button'}
+        nodes = [{'package': system, 'text': 'Allow Amazon Shopping to send you notifications?'},
+                 button, {'package': system, 'text': 'ALLOW', 'bounds': '[30,20][80,50]'}]
+        self.assertIs(_notification_allow_button(nodes), button)
+
     def test_first_launch_uses_android_back_instead_of_skip(self):
         phone = CloudPhone("127.0.0.1:12345")
         skip = [{"text": "Skip sign in", "class": "android.widget.Button",

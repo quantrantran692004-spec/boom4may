@@ -106,11 +106,13 @@ class Q3Q4FlowTests(unittest.TestCase):
             name = f'q{slot+1}'; serial = f'127.0.0.1:{5001+slot}'
             with patch('amazon_android.desktop.profile_status', return_value={'state':'Running','device_id':name+'-device'}) as status, \
                  patch('amazon_android.desktop.open_adb_shell', return_value={'serial':serial}), \
-                 patch('amazon_android.desktop.verify_menu_open') as check:
+                 patch('amazon_android.desktop.verify_menu_open') as check, \
+                 patch('amazon_android.desktop.collapse_terminal_panel') as collapse:
                 on_worker(w._probe_existing_profile, slot, None)
             status.assert_called_once_with(name)
             self.assertEqual(check.call_args.args, (CloudPhone(serial), name))
             self.assertEqual(w.attach_events.get_nowait(), ('ready', None, serial))
+            collapse.assert_called_once_with(name, name + '-device')
 
     def test_four_real_common_flows_wait_for_otp_concurrently_without_crossing_data(self):
         barrier = threading.Barrier(4, timeout=5)

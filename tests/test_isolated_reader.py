@@ -26,6 +26,8 @@ def production_worker_with_fake_android(connection, serial):
     from amazon_android.isolated_reader import _serve
     with patch('amazon_android.account_flow._read_nodes_once',
                side_effect=lambda phone, deadline, stop: [{'serial': phone.serial}]), \
+         patch('amazon_android.account_flow._read_hierarchy',
+               side_effect=lambda phone, deadline, stop: [{'hierarchy_serial': phone.serial}]), \
          patch('amazon_android.account_flow._read_visual_nodes',
                side_effect=lambda phone, deadline, stop: [{'visual_serial': phone.serial}]), \
          patch('amazon_android.marketplace_flow._read_navigation_nodes',
@@ -41,6 +43,8 @@ class IsolationTests(unittest.TestCase):
             self.assertEqual(reader.call('read', 15, threading.Event()), [{'serial': reader.serial}])
             self.assertEqual(reader.call('visual', 15, threading.Event()),
                              [{'visual_serial': reader.serial}])
+            self.assertEqual(reader.call('hierarchy', 15, threading.Event()),
+                             [{'hierarchy_serial': reader.serial}])
             self.assertEqual(reader.call('navigation', 15, threading.Event()),
                              [{'navigation_serial': reader.serial}])
             self.assertTrue(reader.call('scroll', 5, threading.Event(), fling=True, reverse=False))

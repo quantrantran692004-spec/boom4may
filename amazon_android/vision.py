@@ -30,6 +30,9 @@ KNOWN_LABELS = (
     "Proceed to create an account",
     "Mobile number",
     "First and last name",
+    "Password",
+    "Password (at least 6 characters)",
+    "Enter OTP",
     "Verify with WhatsApp",
     "Send code by SMS",
     "Verify mobile number",
@@ -91,6 +94,9 @@ KNOWN_LABELS = (
 FIELD_LABELS = {
     "enter mobile number or email": "phone",
     "first and last name": "name",
+    "password": "password",
+    "password (at least 6 characters)": "password",
+    "enter otp": "otp",
     "enter security code": "otp",
 }
 
@@ -233,10 +239,14 @@ def _single_input_border(candidates: set[tuple[int, int, int, int]]
                             max(0, min(first[3], second[3]) - max(first[1], second[1])))
             area_first = (first[2] - first[0]) * (first[3] - first[1])
             area_second = (second[2] - second[0]) * (second[3] - second[1])
-            if intersection / (area_first + area_second - intersection) < 0.9:
+            if (intersection / min(area_first, area_second) < 0.8 or
+                    min(area_first, area_second) / max(area_first, area_second) < 0.7):
                 return None
-    return (min(box[0] for box in boxes), min(box[1] for box in boxes),
-            max(box[2] for box in boxes), max(box[3] for box in boxes))
+    # Use the shared interior of nested outlines. Their outermost sides can
+    # include the surrounding form card, whose border looks like text when
+    # checking whether the input is empty.
+    return (max(box[0] for box in boxes), max(box[1] for box in boxes),
+            min(box[2] for box in boxes), min(box[3] for box in boxes))
 
 
 def _input_box(image: Image.Image, label_box: tuple[int, int, int, int],
@@ -249,7 +259,7 @@ def _input_box(image: Image.Image, label_box: tuple[int, int, int, int],
     if not 0 <= label_index < len(detections):
         return None
     kind = FIELD_LABELS.get(_normalize(detections[label_index]["text"]))
-    expected_actions = {"phone": {"continue"}, "name": {"continue"},
+    expected_actions = {"phone": {"continue"}, "name": {"continue"}, "password": {"continue"},
                         "otp": {"create your amazon account", "verify mobile number"}}
     actions = [item["box"] for item in detections
                if _normalize(item["text"]) in expected_actions.get(kind, set())
@@ -267,7 +277,10 @@ def _input_box(image: Image.Image, label_box: tuple[int, int, int, int],
     # the same dimensions as an input. Work is vectorized across image pixels.
     rgb = np.asarray(image.convert("RGB"))[start_y:end_y]
     low, high = rgb.min(axis=2), rgb.max(axis=2)
-    neutral = (high - low <= 32) & (low >= 55) & (high <= 235)
+    # The two-field variant can have a paler antialiased right border.
+    password_form = kind in {"name", "password"} and any(
+        _normalize(item["text"]) == "password" for item in detections)
+    neutral = (high - low <= 32) & (low >= 55) & (high <= (240 if password_form else 235))
     red, green, blue = (rgb[:, :, channel].astype(np.int16) for channel in range(3))
     focused_blue = ((red <= 180) & (green >= 65) & (blue >= 95) &
                     (blue <= 245) & (blue - red >= 25) &

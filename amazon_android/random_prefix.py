@@ -23,6 +23,7 @@ from .marketplace_flow import (build_marketplace_steps, _navigation_ready,
 from .create_address_flow import build_create_address_steps
 from .create_address_detail_flow import build_create_address_detail_steps
 from .reload_payment_flow import build_reload_payment_steps
+from .two_fa import build_two_fa_setup_steps
 
 
 SIZE = re.compile(r"(?:Physical|Override) size:\s*(\d+)x(\d+)")
@@ -71,7 +72,7 @@ def _tail_overlay(nodes):
                                          'lens ai', 'allow access'))) for n in nodes))
 
 
-def _tail_candidates(nodes, state):
+def _tail_candidates(nodes, state, *, allow_completed_repeat=False):
     """Choose only category cards and child entries in the open Browse menu."""
     candidates = {}
     ambiguous = set()
@@ -80,7 +81,10 @@ def _tail_candidates(nodes, state):
             continue
         description = node.get("content-desc", "").casefold()
         label = _text(node)
-        if (not label or label in state.tail_attempted or
+        previously_completed = any(state.tail_choices.get(step) == label
+                                   for step in state.tail_completed)
+        if (not label or (label in state.tail_attempted and not
+                          (allow_completed_repeat and previously_completed)) or
                 description.startswith(("home tab", "browse menu tab", "cart tab", "account tab")) or
                 label.startswith(("home tab", "browse menu tab", "cart tab", "account tab")) or
                 label in {"home", "trang chủ", "menu", "browse", "shop by category",
@@ -106,7 +110,8 @@ def _tail_safe_page_choices(nodes, state):
             if label in safe or label in TAIL_MENU_LABELS}
 
 
-def _choose_tail_target(job, number, available, state, *, allow_cross_phone_repeat=False):
+def _choose_tail_target(job, number, available, state, *, allow_cross_phone_repeat=False,
+                        allow_completed_repeat=False):
     """Reserve a different live target per step across concurrent phones."""
     with _tail_choice_lock:
         phones = _tail_sequences.setdefault(job.batch_id, {})
@@ -123,7 +128,9 @@ def _choose_tail_target(job, number, available, state, *, allow_cross_phone_repe
         previous_labels = {sequence[number - 13] for sequence in prior[-1]
                            if len(sequence) >= number - 12} if prior else set()
         choices = [label for label in available if (allow_cross_phone_repeat or label not in used_labels) and
-                   label not in state.tail_attempted and
+                   (label not in state.tail_attempted or
+                    (allow_completed_repeat and any(state.tail_choices.get(step) == label
+                                                    for step in state.tail_completed))) and
                    (allow_cross_phone_repeat or label not in previous_labels)]
         if not choices:
             raise _TailChoicesExhausted(
@@ -164,14 +171,24 @@ def _menu(phone: CloudPhone, width: int, height: int,
         pass  # A browse tap can be delivered despite an ADB response error.
 
 
+def _random_read_budget(phone, deadline, default):
+    """Allow a cold MoreLogin relay reader to initialize without changing Swarmote."""
+    from .isolated_reader import current
+    reader = current(phone.serial)
+    owner = getattr(reader, 'relay_owner_pid', None)
+    morelogin = isinstance(owner, int) and owner > 0
+    return min(35 if morelogin else default, deadline.remaining()), morelogin
+
+
 def _tail_menu(phone: CloudPhone, deadline: AttemptDeadline,
                stop: threading.Event, fallback_state=None) -> list[dict[str, str]]:
     """Read the live Browse menu, allowing three reads for a slow page."""
     for attempt in range(4):  # Three recovery actions plus a final fresh confirmation.
         if stop.is_set():
             raise ToolError("Đã dừng máy này")
+        budget, _ = _random_read_budget(phone, deadline, 12)
         try:
-            nodes = _read_nodes(phone, AttemptDeadline(min(12, deadline.remaining()),
+            nodes = _read_nodes(phone, AttemptDeadline(budget,
                                 notice=deadline.notice), stop, max_attempts=1)
         except ToolError:
             if stop.is_set() or attempt >= 2:
@@ -229,7 +246,7 @@ def _tail_menu(phone: CloudPhone, deadline: AttemptDeadline,
 
 
 def build_tail_steps(phone: CloudPhone, state: RegistrationState) -> tuple[PostMenuStep, ...]:
-    """Open Browse at b12, then make three distinct random navigation visits."""
+    """Open Browse at b12, then make three random navigation visits."""
     def visit_seconds(number):
         if number == 15:
             return 50.0 if state.flow_mode == 'create' else 12.0
@@ -281,13 +298,20 @@ def build_tail_steps(phone: CloudPhone, state: RegistrationState) -> tuple[PostM
             return
         if stop.is_set():
             raise ToolError('Đã dừng máy này')
+        budget, morelogin = _random_read_budget(phone, deadline, 4)
         try:
-            nodes = _read_nodes(phone, AttemptDeadline(min(4, deadline.remaining()),
+            nodes = _read_nodes(phone, AttemptDeadline(budget,
                                 notice=deadline.notice), stop, max_attempts=1)
         except ToolError:
             if stop.is_set():
                 raise
+            if morelogin:
+                raise _PrefixRecoveryStop(
+                    f'b{number}: chưa đọc được trang MoreLogin; giữ bước để kiểm tra')
             nodes = []  # A slow child page must not block its scroll and Back.
+        if morelogin and not nodes:
+            raise _PrefixRecoveryStop(
+                f'b{number}: trang MoreLogin chưa có nội dung đọc được; giữ bước để kiểm tra')
         if screen(nodes) in {'SMS', 'WHATSAPP', 'CREATE_FORM', 'NEW_ACCOUNT',
                              'IDENTIFIER', 'COUNTRY'}:
             raise ToolError(f'b{number}: gặp form tài khoản sau khi mở thẻ con; giữ máy này')
@@ -360,6 +384,7 @@ def build_tail_steps(phone: CloudPhone, state: RegistrationState) -> tuple[PostM
             for attempt in range(3):
                 nodes = read_menu(number, deadline, stop)
                 candidates = _tail_candidates(nodes, state)
+                repeat_candidates = _tail_candidates(nodes, state, allow_completed_repeat=True)
                 if not candidates and screen(nodes) == 'MENU':
                     try:
                         visual = _read_visual_nodes(phone, AttemptDeadline(
@@ -367,21 +392,29 @@ def build_tail_steps(phone: CloudPhone, state: RegistrationState) -> tuple[PostM
                         if screen(visual) == 'MENU':
                             nodes = visual
                             candidates = _tail_candidates(nodes, state)
+                            visual_repeats = _tail_candidates(nodes, state, allow_completed_repeat=True)
+                            if visual_repeats:
+                                repeat_candidates = visual_repeats
                     except ToolError:
                         if stop.is_set():
                             raise
                 top_level = sorted(set(candidates) & (MENU_CARD_LABELS | TAIL_LIST_LABELS))
                 available = top_level + sorted(set(candidates) - set(top_level))
+                if attempt == 2 and not available:
+                    candidates = repeat_candidates
+                    top_level = sorted(set(candidates) & (MENU_CARD_LABELS | TAIL_LIST_LABELS))
+                    available = top_level + sorted(set(candidates) - set(top_level))
                 if available:
                     try:
                         label = _choose_tail_target(job, number, available, state,
-                                                    allow_cross_phone_repeat=attempt == 2)
+                                                    allow_cross_phone_repeat=attempt == 2,
+                                                    allow_completed_repeat=attempt == 2)
                         break
                     except _TailChoicesExhausted:
-                        pass  # Reveal fresh live targets; never fall back to a duplicate.
+                        pass  # Reveal fresh live targets before allowing repeats.
                 if attempt == 2:
-                    raise ToolError(f"b{number}: chưa thấy mục mới khác lựa chọn các máy; "
-                                    "dừng riêng máy này để đọc lại, không bấm trùng")
+                    raise RecoverableStepError(f"b{number}: chưa đọc được mục menu phù hợp; "
+                                               "tự đọc lại bước này")
                 _scroll_up(phone, nodes, deadline)
                 if stop.wait(deadline.allowance(0.4)):
                     raise ToolError("Đã dừng máy này")
@@ -419,6 +452,8 @@ def build_post_auth_steps(phone: CloudPhone, state: RegistrationState) -> tuple[
                   build_reload_payment_steps(phone, state))
     elif state.flow_mode == 'login' and state.login_followup == 'card_only':
         steps += build_reload_payment_steps(phone, state)
+    if state.two_fa_enabled and state.flow_mode in {'create', 'login'}:
+        steps += build_two_fa_setup_steps(phone, state)
     return steps
 
 
@@ -522,7 +557,7 @@ def build_random_steps(phone: CloudPhone, on_otp,
                     continue
                 state.prefix_choices[number] = point
                 deadline.recovering(f"b{number}: đã bấm vị trí danh mục ngẫu nhiên")
-                view_seconds = 8 + secrets.randbelow(3)
+                view_seconds = 13 + secrets.randbelow(3)
                 started = time.monotonic()
                 state.prefix_view_until[number] = started + view_seconds
                 state.prefix_view_seconds[number] = view_seconds
@@ -558,13 +593,25 @@ def _prefix_nodes(phone, deadline, stop):
         raise ToolError('Đã dừng máy này')
     reader = current(phone.serial)  # A serial mismatch must never become a fallback tap.
     try:
-        budget = min(6, deadline.remaining())
+        budget, morelogin = _random_read_budget(phone, deadline, 6)
         if reader is not None:
-            return reader.call('read', budget, stop)
-        return _read_nodes_once(phone, AttemptDeadline(budget), stop)
+            try:
+                nodes = reader.call('read', budget, stop)
+            except ToolError:
+                if not morelogin or stop.is_set():
+                    raise
+                nodes = reader.call('visual', min(45, deadline.remaining()), stop)
+        else:
+            nodes = _read_nodes_once(phone, AttemptDeadline(budget), stop)
+        if morelogin and not nodes and not amazon_is_foreground(phone, timeout=3, adb=cloud_adb):
+            raise _PrefixRecoveryStop('Chưa xác nhận được Amazon trên máy MoreLogin')
+        return nodes
     except ToolError:
         if stop.is_set():
             raise
+        if isinstance(getattr(reader, 'relay_owner_pid', None), int) and reader.relay_owner_pid > 0:
+            if not amazon_is_foreground(phone, timeout=3, adb=cloud_adb):
+                raise _PrefixRecoveryStop('Mất kết nối hoặc Amazon chưa ở trước trên máy MoreLogin')
         return []
 
 

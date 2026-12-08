@@ -16,6 +16,7 @@ import psutil
 _lock = threading.Lock()
 _arranged: set[tuple[int, str, int]] = set()
 _PHONE_TITLE = re.compile(r"(.+) - (ACN\d+)")
+_MORELOGIN_TITLE = re.compile(r"q\d+", re.IGNORECASE)
 
 
 def _sort_key(item):
@@ -65,7 +66,7 @@ def _row_if_fits(work: tuple[int, int, int, int],
     return result
 
 
-def arrange_on_open(handle: int, expected_exe: str) -> None:
+def arrange_on_open(handle: int, expected_exe: str, *, morelogin: bool = False) -> None:
     """Arrange once per new viewer, keeping windows on their current monitor."""
     import win32api
     import win32con
@@ -77,9 +78,10 @@ def arrange_on_open(handle: int, expected_exe: str) -> None:
 
         def collect(candidate, _extra):
             title = win32gui.GetWindowText(candidate)
-            if (not _PHONE_TITLE.fullmatch(title) or
-                    not win32gui.IsWindowVisible(candidate) or
-                    win32gui.IsIconic(candidate)):
+            pattern = _MORELOGIN_TITLE if morelogin else _PHONE_TITLE
+            if (not pattern.fullmatch(title) or
+                    (not morelogin and (not win32gui.IsWindowVisible(candidate) or
+                                        win32gui.IsIconic(candidate)))):
                 return
             try:
                 _, pid = win32process.GetWindowThreadProcessId(candidate)
@@ -103,13 +105,16 @@ def arrange_on_open(handle: int, expected_exe: str) -> None:
         _arranged.intersection_update({(item[0], item[1], item[2]) for item in viewers})
         if (current[0], current[1], current[2]) in _arranged:
             return  # A user may have moved this window since the first layout.
+        if morelogin:
+            for item in group:
+                win32gui.ShowWindow(item[0], win32con.SW_SHOWNOACTIVATE)
         portrait = [(item[5], item[6]) for item in group if item[6] > item[5] * 1.3]
         sizes = portrait or [(item[5], item[6]) for item in group]
         base = (max(1, int(median(size[0] for size in sizes))),
                 max(1, int(median(size[1] for size in sizes))))
         positions = (_row_if_fits(current[4], [(item[5], item[6]) for item in group])
                      or _tiles(current[4], len(group), base))
-        flags = (win32con.SWP_NOACTIVATE | win32con.SWP_NOZORDER |
+        flags = (win32con.SWP_NOACTIVATE | (0 if morelogin else win32con.SWP_NOZORDER) |
                  win32con.SWP_NOOWNERZORDER | win32con.SWP_ASYNCWINDOWPOS)
         for item, (x, y, width, height) in zip(group, positions):
             win32gui.SetWindowPos(item[0], 0, x, y, width, height, flags)

@@ -20,6 +20,32 @@ def _find(nodes, *labels):
     return next(iter(matches.values())) if len(matches) == 1 else None
 
 
+def _card_option(nodes):
+    """Find the card row, including OCR text split across adjacent lines."""
+    direct = _find(nodes, 'add a credit or debit card')
+    if direct is not None:
+        return direct
+    visible = [n for n in nodes if _visible(n) and _text(n)]
+    candidates = {}
+    for first in visible:
+        first_text = _text(first)
+        if not (first_text.startswith('add a credit') or first_text == 'add a'):
+            continue
+        x1, y1, x2, y2 = _bounds(first)
+        for second in visible:
+            if second is first:
+                continue
+            a1, b1, a2, b2 = _bounds(second)
+            combined = ' '.join((first_text, _text(second)))
+            if (combined != 'add a credit or debit card' or
+                    b1 < y1 or b1 > y2 + max(10, (y2 - y1) * 2) or
+                    min(x2, a2) <= max(x1, a1)):
+                continue
+            bounds = f'[{min(x1,a1)},{y1}][{max(x2,a2)},{b2}]'
+            candidates[bounds] = {'bounds': bounds}
+    return next(iter(candidates.values())) if len(candidates) == 1 else None
+
+
 def _target_crop(labels):
     if 'reload balance' in labels:
         return (.15, .85)
@@ -36,6 +62,9 @@ def _target_crop(labels):
 
 def _read_until(phone, deadline, stop, *labels, attempts=5):
     crop = _target_crop(labels)
+    card_search = 'add a credit or debit card' in labels
+    def select(nodes):
+        return _card_option(nodes) if card_search else _find(nodes, *labels)
     for attempt in range(attempts):
         if stop.is_set():
             raise ToolError('Đã dừng máy này')
@@ -44,12 +73,26 @@ def _read_until(phone, deadline, stop, *labels, attempts=5):
         if crop is not None:
             try:
                 nodes = _read_text_region(phone, deadline, stop, crop)
-                target = _find(nodes, *labels)
+                target = select(nodes)
                 if target:
                     return nodes, target
             except ToolError:
                 if stop.is_set():
                     raise
+        if card_search and attempt in {0, 2}:
+            # The row can move above/below the original fixed crop. Re-read
+            # the whole live screen; if the per-phone OCR worker is failing,
+            # try the direct screenshot reader as an independent fallback.
+            for direct in (False, True):
+                try:
+                    nodes = _read_text_region(phone, deadline, stop, (.05, .95),
+                                              direct_visual=direct)
+                    target = select(nodes)
+                    if target is not None:
+                        return nodes, target
+                except ToolError:
+                    if stop.is_set():
+                        raise
         # A single cropped miss returns to the calling step so it can scroll
         # again without a full-screen or native WebView read.
         if crop is None or ('reload balance' in labels and attempts != 1):
@@ -87,6 +130,39 @@ def _card_parts(job):
         raise ToolError('Máy này chưa có thẻ để nhập; giữ b38')
     number, month, year = validate_card(job.account.card).split('|')
     return number, f'{int(month):02d}/{year[-2:]}', job.account.full_name.strip()
+
+
+def _adopt_visible_card_fields(nodes, job, state):
+    """Retain only card values visibly matching this machine's account."""
+    if job is None or job.account is None or not job.account.card:
+        return
+    try:
+        number, expiry, name = _card_parts(job)
+    except ToolError:
+        return
+    labels = ('card number', 'expiration date', 'name on card')
+    headings = [_find(nodes, label) for label in labels]
+    for index, heading in enumerate(headings):
+        if heading is None:
+            continue
+        top = _bounds(heading)[1]
+        next_heading = headings[index + 1] if index < 2 else _find(nodes, 'add and continue')
+        bottom = _bounds(next_heading)[1] if next_heading is not None else top + 140
+        values = [_text(n) for n in nodes if _visible(n) and n is not heading and
+                  top <= _bounds(n)[1] < bottom]
+        if index == 0:
+            matched = any(re.sub(r'\D', '', text) == number or
+                          (re.sub(r'\D', '', text) == number[-4:] and
+                           any(marker in text for marker in ('*', '•', '●', 'xxxx', 'ending')))
+                          for text in values)
+        elif index == 1:
+            matched = any(re.sub(r'\D', '', text) == re.sub(r'\D', '', expiry)
+                          for text in values)
+        else:
+            matched = bool(name) and any(' '.join(text.split()).casefold() ==
+                                         ' '.join(name.split()).casefold() for text in values)
+        if matched:
+            state.reload_card_fields_sent.add(index)
 
 
 def _field_target(nodes, label, next_label, placeholders):
@@ -231,17 +307,25 @@ def build_reload_payment_steps(phone, state):
                 for attempt in range(3):
                     if stop.is_set():
                         raise ToolError('Đã dừng máy này')
-                    try:
-                        nodes = _read_text_region(
-                            phone, AttemptDeadline(min(18, deadline.remaining()),
-                            notice=outer.notice), stop, (.05, .58))
-                        targets = {index: _field_target(nodes, label, following, placeholders)
-                                   for index, (label, following, placeholders, _) in pending}
-                        if all(targets.values()):
-                            break
-                    except ToolError:
-                        if stop.is_set():
-                            raise
+                    # Form position varies by phone and keyboard state. Keep
+                    # every target from one fresh image before entering values.
+                    reads = [((.05, .58), False), ((.05, .95), False)]
+                    if attempt == 2:
+                        reads.append(((.05, .95), True))
+                    for crop, direct in reads:
+                        try:
+                            nodes = _read_text_region(
+                                phone, AttemptDeadline(min(18, deadline.remaining()),
+                                notice=outer.notice), stop, crop, direct_visual=direct)
+                            targets = {index: _field_target(nodes, label, following, placeholders)
+                                       for index, (label, following, placeholders, _) in pending}
+                            if all(targets.values()):
+                                break
+                        except ToolError:
+                            if stop.is_set():
+                                raise
+                    if targets and all(targets.values()):
+                        break
                     if attempt < 2 and stop.wait(min(.5, deadline.remaining())):
                         raise ToolError('Đã dừng máy này')
                 else:

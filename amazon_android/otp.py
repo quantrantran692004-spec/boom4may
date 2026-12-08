@@ -1,4 +1,4 @@
-"""Read one profile's Amazon SMS code from its assigned APIFC URL.
+"""Read one profile's Amazon SMS code from its assigned SMS-record URL.
 
 The account flow reads this URL only after it has sent SMS and confirmed the
 SMS entry screen. URLs and SMS bodies are never included in errors.
@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import re
 import os
+import ipaddress
+import json
 from pathlib import Path
 import threading
 import time
@@ -17,41 +19,110 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from .core import ToolError
 
 
-CODE = re.compile(r"(?<!\d)\d{6}(?!\d)")
+CODE = re.compile(r"(?<![0-9])[0-9]{6}(?![0-9])")
+OTP_LABEL = re.compile(
+    r"\b(?:otp|passcode|verification\s+code|security\s+code|"
+    r"authentication\s+code|one[ -]?time\s+(?:password|code)|"
+    r"sign[ -]?in\s+code|login\s+code|code)\b|"
+    r"mã\s+(?:otp|xác\s+(?:nhận|thực)|đăng\s+nhập|bảo\s+mật)|"
+    r"\bamazon\s*:", re.IGNORECASE)
+HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+LOCAL_SUFFIXES = {"localhost", "local", "internal"}
+
+
+def _sms_host(host: str | None) -> bool:
+    """Accept DNS hosts or public IPs without admitting local endpoints."""
+    if not host or "%" in host:
+        return False
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        pass
+    try:
+        name = host.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return False
+    labels = name.split(".")
+    if (len(name) > 253 or len(labels) < 2 or
+            labels[-1] in LOCAL_SUFFIXES or labels[-1].isdigit() or
+            any(not HOST_LABEL.fullmatch(label) for label in labels)):
+        return False
+    return True
 
 
 def validate_otp_url(raw: str) -> str:
-    """Accept only a tokenized HTTPS SMS-record endpoint."""
+    """Accept public HTTP(S) links regardless of provider or URL path."""
     url = raw.strip()
     if not url or len(url) > 2048 or any(char.isspace() for char in url):
         raise ToolError("URL OTP không hợp lệ")
     try:
         parts = urlsplit(url)
-        tokens = parse_qs(parts.query, keep_blank_values=True).get("token", [])
-        valid = (parts.scheme == "https" and parts.hostname == "apifc.net"
-                 and parts.path == "/smsrecord" and parts.port is None
-                 and not parts.username and not parts.password and not parts.fragment
-                 and len(tokens) == 1 and bool(tokens[0]))
+        valid = (parts.scheme in {"http", "https"} and _sms_host(parts.hostname)
+                 and not parts.username and not parts.password
+                 and (parts.port is None or 1 <= parts.port <= 65535))
     except ValueError:
         valid = False
     if not valid:
-        raise ToolError("URL OTP cần dạng https://apifc.net/smsrecord?token=...")
+        raise ToolError("URL OTP cần là link HTTP hoặc HTTPS hợp lệ")
     return url
 
 
-def otp_token(raw: str) -> str:
+def otp_token(raw: str) -> tuple[str, str]:
     """Return the identity of a validated URL for duplicate-row checks."""
-    return parse_qs(urlsplit(validate_otp_url(raw)).query)["token"][0]
+    parts = urlsplit(validate_otp_url(raw))
+    tokens = parse_qs(parts.query).get("token", [])
+    if len(tokens) == 1:
+        return parts.hostname or "", tokens[0]
+    return parts.hostname or "", parts._replace(netloc=parts.netloc.lower()).geturl()
+
+
+def _same_otp_page(actual: str, expected: str) -> bool:
+    """Browsers add a slash to a URL whose path was empty."""
+    actual_parts, expected_parts = urlsplit(actual), urlsplit(expected)
+    return (actual_parts._replace(path=actual_parts.path or "/") ==
+            expected_parts._replace(path=expected_parts.path or "/"))
 
 
 def extract_otp(body: str) -> str | None:
-    """Read a single six-digit code from the assigned SMS-record response."""
+    """Read one unambiguous six-digit code from common SMS formats."""
     response = body.strip()
     if response.lower().startswith("no|"):
         return None
-    if not response.lower().startswith("yes|") and not re.fullmatch(r"\d{6}", response):
-        return None
+    if response.startswith("{"):
+        try:
+            data = json.loads(response)
+        except (ValueError, RecursionError):
+            data = None
+        if isinstance(data, dict):
+            status = str(data.get("status", "")).strip().lower()
+            if data.get("success") is False or status in {
+                    "no", "waiting", "pending", "error", "failed"}:
+                return None
     codes = set(CODE.findall(response))
+    if not codes:
+        return None
+    trusted_format = response.lower().startswith("yes|") or bool(
+        re.fullmatch(r"[0-9]{6}", response))
+    if not trusted_format:
+        # Match a label and code on the same line; unrelated page numbers or
+        # browser challenges alone must not be mistaken for an SMS code.
+        lines = response.splitlines()
+        for index, line in enumerate(lines):
+            for match in CODE.finditer(line):
+                left = line[max(0, match.start() - 48):match.start()]
+                right = line[match.end():match.end() + 48]
+                if re.fullmatch(r"\s*[0-9]{6}\s*", line):
+                    if index:
+                        left = lines[index - 1][-48:] + " " + left
+                    if index + 1 < len(lines):
+                        right += " " + lines[index + 1][:48]
+                if OTP_LABEL.search(left) or OTP_LABEL.search(right):
+                    trusted_format = True
+                    break
+            if trusted_format:
+                break
+    if not trusted_format:
+        return None
     if len(codes) > 1:
         raise ToolError("Phản hồi OTP có nhiều mã sáu số; kiểm tra mã đúng hàng máy")
     return next(iter(codes), None)
@@ -138,13 +209,13 @@ def _read_otp_in_browser(url: str, previous_code: str | None, *,
                                 if response is None:
                                     break
                                 challenge = response.headers.get("cf-mitigated") == "challenge"
-                                if challenge or not response.ok or page.url != url:
+                                if challenge or not response.ok or not _same_otp_page(page.url, url):
                                     if headless:
                                         break
                                     # Keep real Chrome open through a challenge;
                                     # read again if it returns to the OTP URL.
                                     reload_page = False
-                            if page.url == url:
+                            if _same_otp_page(page.url, url):
                                 body = page.locator("body").inner_text(
                                     timeout=timeout_ms(until))
                                 code = extract_otp(body)

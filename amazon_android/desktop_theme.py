@@ -94,11 +94,11 @@ STATES = {
 
 
 def state_style(state):
-    if state in {"done", "post_done", "web_ready"}:
+    if state in {"done", "post_done", "web_ready", "morelogin_wait", "morelogin_running_wait"}:
         return STATES["success"]
     if state in {"error", "uncertain", "post_paused"}:
         return STATES["error"]
-    if state in {"stopped", "post_stopped", "stop_requested"}:
+    if state in {"stopped", "post_stopped", "stop_requested", "morelogin_needs_account"}:
         return STATES["stopped"]
     if state in {"queued", "retry_queued", "resume_queued"}:
         return STATES["waiting"]
@@ -111,7 +111,9 @@ def status_title(state):
     """Short presentation label; the original message is always kept separately."""
     return {
         "done": "Đã tới menu", "web_ready": "Profile đã mở",
-        "post_done": "Hoàn tất", "error": "Cần kiểm tra",
+        "post_done": "Hoàn tất", "morelogin_wait": "Đã tạo Profile",
+        "morelogin_running_wait": "Đã mở máy", "error": "Cần kiểm tra",
+        "morelogin_needs_account": "Chờ thông tin Amazon",
         "uncertain": "Chưa xác định", "post_paused": "Cần kiểm tra",
         "stopped": "Đã dừng", "post_stopped": "Đã dừng", "stop_requested": "Đang dừng",
         "queued": "Đang chờ", "retry_queued": "Chờ tiếp tục", "resume_queued": "Đang nối lại",

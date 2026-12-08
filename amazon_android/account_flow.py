@@ -31,6 +31,7 @@ UI_PATH = "/sdcard/amazon_tool_post_menu.xml"
 SIZE = re.compile(r"(?:Physical|Override) size:\s*(\d+)x(\d+)")
 PHONE_FIELD = "Enter mobile number or email"
 NAME_FIELD = "First and last name"
+PASSWORD_FIELD = "Password"
 OTP_FIELD = "Enter security code"
 LOGIN_VERIFY_LABEL = "Verify mobile number"
 MENU_CARD_LABELS = frozenset({
@@ -62,7 +63,7 @@ def screen(nodes: list[dict[str, str]]) -> str:
     create_heading = any(_has(nodes, title) for title in
                          ("Create account", "Create an account", "Create your Amazon account"))
     name_label = _has(nodes, NAME_FIELD)
-    if (create_heading and name_label) or (
+    if (name_label and _has(nodes, PASSWORD_FIELD) and _has(nodes, "Mobile number")) or (name_label and len(_visible_edit_fields(nodes)) == 1) or (create_heading and name_label) or (
             (create_heading or name_label) and
             _has(nodes, "Mobile number") and _has(nodes, "Continue") and
             len(_visible_edit_fields(nodes)) == 1):
@@ -132,6 +133,23 @@ class _UiReadIncomplete(RecoverableStepError):
     pass
 
 
+class _MoreLoginReadStop(ToolError):
+    terminal = True
+
+
+def _morelogin_adb_online(phone):
+    try:
+        result = cloud_adb(phone, 'get-state', timeout=5, check=False)
+        if result.returncode != 0 or result.stdout.strip() != 'device':
+            return False
+        # A relay can advertise "device" while rejecting shell commands.
+        probe = cloud_adb(phone, 'shell', 'getprop', 'ro.build.version.release',
+                          timeout=5, check=False)
+        return probe.returncode == 0 and bool(re.fullmatch(r'\d+(?:\.\d+)*', probe.stdout.strip()))
+    except ToolError:
+        return False
+
+
 def _read_nodes(phone: CloudPhone, deadline: AttemptDeadline,
                 stop: threading.Event, *, max_attempts: int | None = None) -> list[dict[str, str]]:
     attempt = 0
@@ -145,9 +163,17 @@ def _read_nodes(phone: CloudPhone, deadline: AttemptDeadline,
             if (not isinstance(exc, _UiReadIncomplete) and
                     not isinstance(exc.__cause__, TimeoutExpired)):
                 raise
-            if max_attempts is not None and attempt + 1 >= max_attempts:
+            attempt += 1
+            from .isolated_reader import current
+            reader = current(phone.serial)
+            owner = getattr(reader, 'relay_owner_pid', None)
+            if isinstance(owner, int) and owner > 0 and attempt >= 3:
+                if not _morelogin_adb_online(phone):
+                    raise _MoreLoginReadStop('Mất kết nối ADB MoreLogin; Tiếp tục để nối lại đúng máy') from exc
+                if attempt >= 6:
+                    raise _MoreLoginReadStop('ADB còn nối nhưng chưa đọc được màn Amazon; kiểm tra máy này') from exc
+            if max_attempts is not None and attempt >= max_attempts:
                 raise
-        attempt += 1
         if attempt == 1 or attempt % 5 == 0:
             deadline.recovering(f"Đọc màn hình chưa xong · đang tự phục hồi lần {attempt}")
         stop.wait(deadline.allowance(min(1, 0.1 * attempt)))
@@ -161,6 +187,15 @@ def _read_nodes_once(phone: CloudPhone, deadline: AttemptDeadline,
         try:
             return reader.call('read', min(35, deadline.remaining()), stop)
         except ToolError as exc:
+            if (isinstance(getattr(reader, 'relay_owner_pid', None), int) and
+                    reader.relay_owner_pid > 0 and not stop.is_set()):
+                try:
+                    visual = reader.call('visual', min(45, deadline.remaining()), stop)
+                    if visual:
+                        return visual  # The page can be valid even when its type is unknown.
+                except ToolError:
+                    if stop.is_set():
+                        raise
             raise _UiReadIncomplete(str(exc)) from exc
     # Remember only the successful reading method, never a stale screen/frame.
     # Reprobe accessibility every 20 seconds and when visual reading fails.
@@ -184,7 +219,13 @@ def _read_nodes_once(phone: CloudPhone, deadline: AttemptDeadline,
     kind = screen(nodes)
     if kind != "UNKNOWN" and (kind not in {"IDENTIFIER", "CREATE_FORM", "SMS"}
                               or _visible_edit_fields(nodes)):
-        return nodes
+        if kind != "CREATE_FORM" or not _has(nodes, PASSWORD_FIELD):
+            return nodes
+        try:
+            _field_for_label([node for node in nodes if _visible(node)], (PASSWORD_FIELD,))
+            return nodes
+        except ToolError:
+            pass  # Try OCR when the WebView hides the password control.
     try:
         visual = _read_visual_nodes(phone, deadline, stop)
     except _UiReadIncomplete:
@@ -206,8 +247,12 @@ def _read_hierarchy(phone: CloudPhone, deadline: AttemptDeadline,
     if stop.is_set():
         raise ToolError("Đã dừng máy này")
     deadline.remaining()
+    # The isolated reader receives at most 35 seconds; a few milliseconds
+    # elapse before this check, so MoreLogin must allow time for that overhead.
     fast_xml = (ui_backend.read_tree(phone) if ui_backend.ready(phone) or
-                deadline.remaining() >= 35 else None)
+                deadline.remaining() >= 35 or
+                (phone.relay_owner_pid is not None and deadline.remaining() >= 30)
+                else None)
     if fast_xml is not None:
         deadline.remaining()
         nodes = _parse_ui_nodes(fast_xml)
@@ -346,6 +391,10 @@ class _ScreenWaitExpired(ToolError):
     pass
 
 
+class _MoreLoginContinuePending(ToolError):
+    terminal = True
+
+
 def _button(nodes: list[dict[str, str]], label: str,
             *, below: dict[str, str] | None = None) -> dict[str, str]:
     """Select the visible action control, not a hidden duplicate label."""
@@ -472,12 +521,17 @@ def _wait_screen(phone: CloudPhone, expected: set[str],
     unknown_since = None
     last_screen = "UNKNOWN"
     last_read_failed = False
+    from .isolated_reader import current
+    reader = current(phone.serial)
+    owner = getattr(reader, 'relay_owner_pid', None)
+    morelogin = isinstance(owner, int) and owner > 0
     while True:
         if stop.is_set():
             raise ToolError("Đã dừng máy này")
         deadline.remaining()
         try:
-            nodes = _read_nodes(phone, deadline, stop)
+            nodes = (_read_nodes(phone, deadline, stop, max_attempts=1) if morelogin else
+                     _read_nodes(phone, deadline, stop))
         except ToolError as exc:
             if not isinstance(exc, _UiReadIncomplete) and not isinstance(exc.__cause__, TimeoutExpired):
                 raise
@@ -670,16 +724,34 @@ class _CountryReadStop(ToolError):
 
 def _country_nodes(phone, deadline, stop):
     """Read after each b6 gesture without entering an unbounded UI retry."""
+    from .isolated_reader import current
+    reader = current(phone.serial)
+    # A MoreLogin relay may need to initialize UiAutomator2 on this read.
+    # The regular 12-second budget prevents that backend from starting at all.
+    owner = getattr(reader, 'relay_owner_pid', None)
+    morelogin = isinstance(owner, int) and owner > 0
+    read_budget = 35 if morelogin else 12
     for attempt in range(3):
         if stop.is_set():
             raise ToolError('Đã dừng máy này')
         try:
-            return _read_nodes(phone, AttemptDeadline(min(12, deadline.remaining())),
+            if morelogin:
+                try:
+                    visual = reader.call('visual', min(45, deadline.remaining()), stop)
+                    if screen(visual) in {'COUNTRY', 'IDENTIFIER', 'NEW_ACCOUNT',
+                                          'CREATE_FORM', 'WHATSAPP', 'SMS'}:
+                        return visual
+                except ToolError:
+                    if stop.is_set():
+                        raise
+            return _read_nodes(phone, AttemptDeadline(min(read_budget, deadline.remaining())),
                                stop, max_attempts=1)
         except ToolError as exc:
             if stop.is_set():
                 raise
             if attempt == 2:
+                if morelogin and not _morelogin_adb_online(phone):
+                    raise _MoreLoginReadStop('Mất kết nối ADB MoreLogin; Tiếp tục để nối lại đúng máy') from exc
                 raise _CountryReadStop('b6: đọc danh sách lỗi ba lần; giữ bước máy này') from exc
             deadline.recovering(f'b6: đọc lại danh sách sau cuộn ({attempt + 1}/3)')
             if stop.wait(0.4):
@@ -735,7 +807,12 @@ def _find_scrolling(phone: CloudPhone, label: str,
                         return _button(nodes, label, below=anchors[0])
                     raise
             return _unique(matches, label, starts=starts)
-        signature = country_labels if country_list else visible
+        # Some Android/WebView builds expose the picker and visible text but
+        # omit the formatted country rows. Compare that live text as a
+        # fallback so an unchanged bottom does not cause repeated flings.
+        morelogin_fallback = bool(country_list and country_state is not None and
+                                  country_state.morelogin_country_fallback)
+        signature = (country_labels or visible if morelogin_fallback else country_labels) if country_list else visible
         stalled = signature == previous
         if stalled and not country_list:
             break
@@ -745,7 +822,7 @@ def _find_scrolling(phone: CloudPhone, label: str,
             if not reverse:
                 # Known bottom rows need no duplicate read before reversing.
                 # Unchanged rows remain a fallback if OCR misses the landmarks.
-                if bottom_visible or (stalled and country_labels and forward_swipes):
+                if bottom_visible or (stalled and signature and forward_swipes):
                     reverse = True
                     if country_state is not None:
                         country_state.country_reverse_started = True
@@ -768,7 +845,8 @@ def _find_scrolling(phone: CloudPhone, label: str,
                    fling=fling, reverse=reverse or gentle_reverse,
                    gentle_reverse=gentle_reverse,
                    force_adb=bool(country_list and reverse),
-                   first_reverse_triple=bool(country_list and reverse and reverse_swipes == 0))
+                   first_reverse_triple=bool(country_list and reverse and reverse_swipes == 0
+                                             and not morelogin_fallback))
         if country_list and reverse:
             reverse_swipes += 1
             if country_state is not None:
@@ -852,9 +930,34 @@ def _field(nodes: list[dict[str, str]], label: str) -> dict[str, str]:
         return _field_for_label(visible_nodes, (label,))
     except ToolError:
         fields = _visible_edit_fields(visible_nodes)
-        if len(fields) == 1:
+        if label != PASSWORD_FIELD and len(fields) == 1:
             return fields[0]
     raise ToolError(f"Không xác định được ô '{label}' của máy này")
+
+
+def _name_field(nodes: list[dict[str, str]]) -> dict[str, str]:
+    """Use the visible name label when WebView omits its input node."""
+    if _has(nodes, PASSWORD_FIELD):
+        visible = [node for node in nodes if _visible(node)]
+        field = _field_for_label(visible, (NAME_FIELD,))
+        password_labels = [node for node in visible if _has([node], PASSWORD_FIELD)]
+        if (len({node.get("bounds", "") for node in password_labels}) != 1 or
+                _bounds(field)[1] >= _bounds(password_labels[0])[1]):
+            raise ToolError("Không xác định được ô tên trước ô mật khẩu")
+        return field
+    try:
+        return _field(nodes, NAME_FIELD)
+    except ToolError:
+        labels = [node for node in nodes if _visible(node) and _has([node], NAME_FIELD)]
+        by_bounds = {node['bounds']: node for node in labels}
+        if len(by_bounds) != 1 or screen(nodes) != 'CREATE_FORM':
+            raise
+        x1, y1, x2, y2 = _bounds(next(iter(by_bounds.values())))
+        height = y2 - y1
+        return {'class': 'android.widget.EditText', 'vision': 'true',
+                'text': '', 'name-unknown': 'true',
+                'bounds': f'[{x1},{y2 + max(2, height // 2)}]'
+                          f'[{x2},{y2 + max(3, height * 3 // 2)}]'}
 
 
 def _keyboard_visible(phone: CloudPhone, deadline: AttemptDeadline) -> bool:
@@ -864,13 +967,18 @@ def _keyboard_visible(phone: CloudPhone, deadline: AttemptDeadline) -> bool:
     return bool(re.search(r"\bmInputShown=true\b", result.stdout))
 
 
+def _keyboard_in_nodes(nodes: list[dict[str, str]]) -> bool:
+    return any(_visible(node) and (_text(node) in {'?123', '? 123'} or
+               'inputmethod' in node.get('package', '').casefold()) for node in nodes)
+
+
 def _tap_input(phone: CloudPhone, field: dict[str, str],
                deadline: AttemptDeadline, stop: threading.Event, *,
                label: str | None = None) -> list[dict[str, str]]:
     """Retarget and verify a field before any input is sent to Android."""
     label = label or {"phone": PHONE_FIELD, "name": NAME_FIELD, "otp": OTP_FIELD}.get(
         field.get("vision-field-kind", ""))
-    expected = {PHONE_FIELD: "IDENTIFIER", NAME_FIELD: "CREATE_FORM", OTP_FIELD: "SMS"}
+    expected = {PHONE_FIELD: "IDENTIFIER", NAME_FIELD: "CREATE_FORM", PASSWORD_FIELD: "CREATE_FORM", OTP_FIELD: "SMS"}
     if label not in expected:
         raise ValueError("Unknown input field")
     for attempt in range(3):
@@ -1000,6 +1108,77 @@ def _type_field(phone: CloudPhone, label: str, value: str,
     raise ToolError(f"Chưa xác nhận được nội dung ô '{label}'")
 
 
+def _same_name(actual: str, expected: str) -> bool:
+    return " ".join(actual.split()).casefold() == " ".join(expected.split()).casefold()
+
+
+def _clear_name_input(phone: CloudPhone, deadline: AttemptDeadline) -> None:
+    """Replace the name as a whole so an incomplete OCR value is never appended."""
+    timeout = max(1, math.ceil(min(6, deadline.remaining())))
+    selected = cloud_adb(phone, "shell", "input", "keycombination",
+                         "CTRL_LEFT", "A", timeout=timeout, check=False)
+    if selected.returncode == 0:
+        cloud_adb(phone, "shell", "input", "keyevent", "KEYCODE_DEL", timeout=timeout)
+    else:
+        # The name is limited to 100 characters; clear it even if OCR saw only a prefix.
+        cloud_adb(phone, "shell", "input", "keyevent", "KEYCODE_MOVE_END",
+                   *("KEYCODE_DEL",) * 100, timeout=max(1, math.ceil(min(15, deadline.remaining()))))
+
+
+def _type_name_field(phone: CloudPhone, value: str,
+                     deadline: AttemptDeadline, stop: threading.Event, *,
+                     nodes: list[dict[str, str]], state: RegistrationState) -> list[dict[str, str]]:
+    if stop.is_set():
+        raise ToolError("Đã dừng máy này")
+    field = _name_field(nodes)
+    if _same_name(field.get("text", ""), value) or state.name_input_value == value:
+        state.name_input_value = value
+        return nodes
+    if field.get("vision") == "true" or field.get("focused") != "true":
+        _tap(phone, field, deadline)
+    if field.get("text", "") or field.get("name-unknown") == "true":
+        _clear_name_input(phone, deadline)
+    try:
+        type_characters(phone, value, deadline, stop)
+    except ToolError:
+        if stop.is_set():
+            raise
+        fresh = _read_nodes(phone, deadline, stop)
+        if not _same_name(_name_field(fresh).get("text", ""), value):
+            raise
+        nodes = fresh
+    state.name_input_value = value
+    if stop.wait(deadline.allowance(0.4)):
+        raise ToolError("Đã dừng máy này")
+    return nodes
+
+
+def _type_optional_password(phone: CloudPhone, value: str, deadline: AttemptDeadline,
+                            stop: threading.Event, *, nodes: list[dict[str, str]],
+                            state: RegistrationState) -> None:
+    """Fill only a positively identified password field, at most once."""
+    field = _field(nodes, PASSWORD_FIELD)
+    if _bounds(field) == _bounds(_name_field(nodes)):
+        raise ToolError("Không phân biệt được ô tên và mật khẩu; kiểm tra máy này")
+    current = field.get("text", "")
+    if current == value:
+        state.name_password_input = "sent"
+        return
+    if (state.name_password_input == "sent" and len(current) == len(value) and
+            all(char in "*•●·" for char in current)):
+        return
+    if state.name_password_input or current:
+        raise ToolError("Chưa xác nhận được ô mật khẩu; kiểm tra trực tiếp trước khi Tiếp tục")
+    if field.get("vision") == "true" or field.get("focused") != "true":
+        nodes = _tap_input(phone, field, deadline, stop, label=PASSWORD_FIELD)
+        field = _field(nodes, PASSWORD_FIELD)
+        if field.get("text", ""):
+            raise ToolError("Ô mật khẩu không còn trống; kiểm tra trực tiếp trên máy")
+    state.name_password_input = "attempted"
+    type_characters(phone, value, deadline, stop)
+    state.name_password_input = "sent"
+
+
 def _at_or_after(nodes: list[dict[str, str]], kind: str) -> bool:
     order = {"MENU": 0, "IDENTIFIER": 1, "NEW_ACCOUNT": 2,
              "CREATE_FORM": 3, "WHATSAPP": 4, "SMS": 5}
@@ -1050,7 +1229,7 @@ def _wait_after_sms(phone: CloudPhone, deadline: AttemptDeadline,
     return False
 
 
-def _resume_address_payment_index(phone, steps, current, deadline, stop, registration):
+def _resume_address_payment_index(phone, steps, current, deadline, stop, registration, job=None):
     """Adopt a later screen the user reached manually on this phone."""
     from .marketplace_flow import _read_text_region
 
@@ -1063,6 +1242,10 @@ def _resume_address_payment_index(phone, steps, current, deadline, stop, registr
             raise
         return current
     labels = {_text(node).rstrip(':') for node in nodes if _visible(node)}
+    current_match = re.match(r'b(\d+)', steps[current].name)
+    if current_match is None:
+        return current
+    current_number = int(current_match.group(1))
     if steps[current].name.startswith('b31 '):
         from .create_address_flow import _account_content
         if _account_content(nodes):
@@ -1083,9 +1266,10 @@ def _resume_address_payment_index(phone, steps, current, deadline, stop, registr
         stage = 36
     elif 'reload balance' in labels:
         stage = 33
-    elif 'address saved' in labels or 'personal addresses' in labels:
+    elif ('address saved' in labels or
+          'personal addresses' in labels and current_number >= 30):
         stage = 31
-    elif (steps[current].name.startswith('b28 ') and
+    elif (current_number <= 28 and
           'make this my default address' in labels and
           any(re.fullmatch(r'\d{5}(?:-\d{4})?', label) for label in labels)):
         stage = 29
@@ -1102,6 +1286,22 @@ def _resume_address_payment_index(phone, steps, current, deadline, stop, registr
         stage = 26
     elif 'your addresses' in labels and stage is None:
         stage = 24
+    if stage == 38:
+        from .reload_payment_flow import _adopt_visible_card_fields
+        _adopt_visible_card_fields(nodes, job, registration)
+    if stage == 29 and 'make this my default address' in labels:
+        from .create_address_detail_flow import _default_visual_label, _default_box_checked
+        checkbox_label = _default_visual_label(nodes)
+        if checkbox_label is not None:
+            try:
+                screenshot = cloud_screenshot(phone, timeout=max(1, math.ceil(min(6, deadline.remaining()))))
+                with Image.open(BytesIO(screenshot)) as image:
+                    if _default_box_checked(image, checkbox_label) is True:
+                        registration.create_address_completed.add(29)
+                        stage = 30
+            except (ToolError, OSError):
+                if stop.is_set():
+                    raise
     if steps[current].name.startswith('b28 ') and stage in {None, 28}:
         prefix = registration.create_address_prefix or registration.create_address_proxy_prefix
         if prefix and (prefix in labels or any(label.startswith(prefix + ' ')
@@ -1109,18 +1309,82 @@ def _resume_address_payment_index(phone, steps, current, deadline, stop, registr
             registration.create_address_prefix = prefix
             registration.create_address_prefix_sent = True
             registration.create_address_prefix_sent_at = time.monotonic()
+        from .create_address_detail_flow import _blank_street_target
+        if _blank_street_target(nodes) is not None:
+            registration.create_address_suggestion_tapped_at = None
+            if registration.create_address_prefix_sent:
+                registration.create_address_prefix_sent_at = 0
     if stage is None:
         return current
     target = next((index for index, step in enumerate(steps)
                    if step.name.startswith(f'b{stage} ')), current)
-    if target <= current:
+    if target < current:
+        if 23 <= stage <= 31:
+            registration.create_address_completed.difference_update(range(stage, 32))
+            registration.reload_completed.clear()
+            if stage <= 28:
+                registration.create_address_suggestion_tapped_at = None
+            if stage <= 30:
+                registration.create_address_submit_attempts = 0
+                registration.create_address_submit_sent_at = None
+                registration.create_address_saved_at = None
+        elif 32 <= stage <= 39:
+            registration.reload_completed.difference_update(range(stage, 40))
+        return target
+    if target == current:
         return current
     for step in steps[current:target]:
-        number = int(step.name.split(' ', 1)[0][1:])
-        if 23 <= number <= 31:
+        match = re.match(r'b(\d+)', step.name)
+        if match is None:
+            continue
+        number = int(match.group(1))
+        if 1 <= number <= 3:
+            registration.prefix_completed.add(number)
+        elif 12 <= number <= 15:
+            registration.tail_completed.add(number)
+        elif 16 <= number <= 22:
+            registration.marketplace_completed.add(number)
+        elif 23 <= number <= 31:
             registration.create_address_completed.add(number)
         elif 32 <= number <= 39:
             registration.reload_completed.add(number)
+    return target
+
+
+def _resume_marketplace_index(phone, steps, current, deadline, stop, registration, *, nodes=None):
+    """Reconcile known country screens without replaying earlier taps."""
+    from .marketplace_flow import (_read, _kind, _resolve, _locale_button,
+                                   _us_row, _us_selected)
+    if nodes is None:
+        nodes = _read(phone, deadline, stop, navigation=True)
+    kind = _kind(nodes)
+    number = int(steps[current].name.split(' ', 1)[0][1:])
+    target_number = None
+    if kind == 'MARKET_SETTINGS':
+        target_number = 21 if _us_selected(nodes) else 18
+    elif kind == 'MARKET_COUNTRIES':
+        target_number = 20 if _resolve(_us_row, nodes) is not None else 19
+    elif number <= 17 and _resolve(_locale_button, nodes) is not None:
+        target_number = 17
+    elif number == 21 and kind == 'ACCOUNT':
+        # This step is entered only after selecting US; Account means Done
+        # has been handled manually, but b22 still needs its person-tab tap.
+        registration.marketplace_done_sent = True
+        registration.marketplace_done_confirmed = True
+        target_number = 22
+    if target_number is None:
+        return current
+    target = next((i for i, step in enumerate(steps)
+                   if step.name.startswith(f'b{target_number} ')), current)
+    if target == current:
+        return current
+    if target < current:
+        registration.marketplace_completed.difference_update(range(target_number, 23))
+        registration.marketplace_done_sent = False
+        registration.marketplace_done_confirmed = False
+        registration.marketplace_done_attempts = 0
+        registration.marketplace_done_at = None
+    registration.marketplace_completed.update(range(16, target_number))
     return target
 
 
@@ -1130,27 +1394,56 @@ def resume_common_index(phone: CloudPhone, steps: tuple[PostMenuStep, ...],
                         registration: RegistrationState | None = None,
                         job: RunJob | None = None) -> int:
     """Resume common form steps from live, row-checked UI after manual repair."""
+    if registration is not None:
+        registration.resume_sms_needs_code = False
+    if current < len(steps) and steps[current].name == "2FA · chờ sau OTP":
+        return current
     create = next((index for index, step in enumerate(steps)
                    if step.name == FINAL_SMS_STEP), len(steps) - 1)
+    if (registration is not None and current < len(steps) and
+            (registration.flow_mode == 'create' or
+             registration.flow_mode == 'login' and registration.login_followup != 'none') and
+            re.match(r'b(?:[1-9]|1[0-9]|2[0-2])[a-z]?\s', steps[current].name) and
+            any(re.match(r'b(?:2[3-9]|3[0-9])\s', step.name) for step in steps)):
+        # The user may have repaired several steps and already reached an
+        # address/payment screen. Do not replay the intervening taps.
+        target = _resume_address_payment_index(phone, steps, current, deadline,
+                                               stop, registration, job)
+        if target != current:
+            return target
+    if (registration is not None and current == create + 1 and
+            current < len(steps) and steps[current].name.startswith('b12 ') and
+            registration.flow_mode != 'create' and registration.login_jump_seen and
+            not registration.create_flow_seen and registration.login_verify_pressed):
+        nodes = _read_nodes(phone, deadline, stop)
+        if screen(nodes) == 'SMS':
+            if job is not None:
+                _check_summary(nodes, job)
+            return create
+    if (registration is not None and current < len(steps) and
+            re.match(r'b(?:1[6-9]|2[0-2])\s', steps[current].name)):
+        return _resume_marketplace_index(phone, steps, current, deadline, stop, registration)
+    if (registration is not None and current < len(steps) and
+            re.match(r'b(?:12|13|14|15)\s', steps[current].name)):
+        from .marketplace_flow import _read, _kind
+        try:
+            nodes = _read(phone, deadline, stop, navigation=True)
+        except ToolError:
+            if stop.is_set():
+                raise
+            return current
+        if _kind(nodes) in {'MARKET_SETTINGS', 'MARKET_COUNTRIES'}:
+            registration.tail_completed.update({12, 13, 14, 15})
+            return _resume_marketplace_index(phone, steps, current, deadline, stop,
+                                             registration, nodes=nodes)
+        return current
     if (registration is not None and
             (registration.flow_mode == 'create' or
              registration.flow_mode == 'login' and
              registration.login_followup != 'none') and
             current < len(steps) and re.match(r'b(?:2[3-9]|3[0-9])\s', steps[current].name)):
         return _resume_address_payment_index(phone, steps, current, deadline,
-                                             stop, registration)
-    # At the login b11b -> b12 boundary, Verify may have left the SMS form on
-    # screen. Recheck that one boundary before trusting the saved next step.
-    if (registration is not None and current == create + 1 and
-            current < len(steps) and steps[current].name.startswith("b12 ") and
-            registration.flow_mode != "create" and
-            registration.login_jump_seen and not registration.create_flow_seen and
-            registration.login_verify_pressed):
-        nodes = _read_nodes(phone, deadline, stop)
-        if screen(nodes) == "SMS":
-            if job is not None:
-                _check_summary(nodes, job)
-            return create  # Bounded second Verify attempt stays on this phone.
+                                             stop, registration, job)
     # Beyond that boundary, the saved step is authoritative. A native dump can
     # block or misclassify a WebView and must not rewind b13–b38.
     if current > create:
@@ -1158,9 +1451,31 @@ def resume_common_index(phone: CloudPhone, steps: tuple[PostMenuStep, ...],
     if registration is not None and job is not None:
         first = next((i for i, step in enumerate(steps) if step.name == "b4 Sign In"), 0)
         if current < first:
-            return current  # All three random views must still finish.
-        nodes = _read_nodes(phone, deadline, stop)
+            # A broken per-phone reader must not retry forever before b1.
+            try:
+                nodes = _read_nodes(phone, AttemptDeadline(min(12, deadline.remaining()),
+                                    notice=deadline.notice), stop, max_attempts=3)
+            except ToolError as exc:
+                if stop.is_set():
+                    raise ToolError("Đã dừng máy này") from exc
+                if (not isinstance(exc, _UiReadIncomplete) and
+                        not isinstance(exc.__cause__, TimeoutExpired)):
+                    raise
+                deadline.recovering("Đang thử đọc ảnh trực tiếp của máy")
+                try:
+                    nodes = _read_visual_nodes(
+                        phone, AttemptDeadline(min(18, deadline.remaining()),
+                        notice=deadline.notice), stop)
+                except ToolError as visual_exc:
+                    if stop.is_set():
+                        raise ToolError("Đã dừng máy này") from visual_exc
+                    raise ToolError("Chưa đọc được màn hình máy trước b1; kiểm tra kết nối rồi bấm Tiếp tục") from visual_exc
+        else:
+            nodes = _read_nodes(phone, deadline, stop)
         kind = screen(nodes)
+        if current < first and kind not in {'IDENTIFIER', 'COUNTRY', 'NEW_ACCOUNT',
+                                            'CREATE_FORM', 'WHATSAPP', 'SMS'}:
+            return current
         tail = next((i for i, step in enumerate(steps) if step.name.startswith("b12 ")), None)
         browse = {node.get("bounds") for node in nodes if _visible(node) and
                   node.get("content-desc", "").casefold().startswith("browse menu tab")}
@@ -1180,6 +1495,8 @@ def resume_common_index(phone: CloudPhone, steps: tuple[PostMenuStep, ...],
             if (kind in {"WHATSAPP", "SMS"} and not registration.create_flow_seen and
                     registration.flow_mode != "create"):
                 registration.login_jump_seen = True
+        if current < first:
+            registration.prefix_completed.update({1, 2, 3})
         if kind == "SMS":
             try:
                 value = _field(nodes, OTP_FIELD).get("text", "")
@@ -1190,6 +1507,7 @@ def resume_common_index(phone: CloudPhone, steps: tuple[PostMenuStep, ...],
                 registration.login_otp_confirmed = bool(
                     registration.login_jump_seen and not registration.create_flow_seen)
                 return min(current, create) if current > create else create
+            registration.resume_sms_needs_code = not registration.code
         if current >= create and (registration.create_pressed or registration.login_verify_pressed):
             return current
         target_name = {"MENU": "b4 Sign In", "IDENTIFIER": "b4 Sign In",
@@ -1340,10 +1658,66 @@ def build_common_steps(phone: CloudPhone,
         if screen(nodes) != "IDENTIFIER" or not _has(nodes, "US +1"):
             raise ToolError("Máy này chưa xác nhận số điện thoại US +1")
         _check_summary(nodes, job)
-        _tap_for_transition(phone, _button(nodes, "Continue"), deadline)
-        _wait_screen(phone, {"NEW_ACCOUNT", "CREATE_FORM", "WHATSAPP", "SMS"},
-                     deadline, stop, max_wait=20,
-                     timeout_message="Continue chưa chuyển màn; đọc lại máy này")
+        if state.morelogin_country_fallback and state.morelogin_b7_continue_sent:
+            if not state.morelogin_b7_continue_attempts:
+                state.morelogin_b7_continue_attempts = 1
+            try:
+                _wait_screen(phone, {"NEW_ACCOUNT", "CREATE_FORM", "WHATSAPP", "SMS"},
+                             deadline, stop, max_wait=12,
+                             timeout_message="Amazon chưa chuyển màn sau Continue")
+                return
+            except _ScreenWaitExpired:
+                if state.morelogin_b7_continue_attempts >= 2:
+                    raise _MoreLoginContinuePending(
+                        "Đã kiểm tra hai lần Continue nhưng Amazon chưa chuyển màn")
+                # Retry once only when two fresh observations still prove the
+                # same US form and the same phone; never retry an advanced page.
+                for _ in range(2):
+                    nodes = _registration_nodes(phone, deadline, stop)
+                    if _at_or_after(nodes, "NEW_ACCOUNT"):
+                        return
+                    if screen(nodes) != "IDENTIFIER" or not _has(nodes, "US +1"):
+                        raise _MoreLoginContinuePending("Màn sau Continue chưa rõ; kiểm tra máy này")
+                    _check_summary(nodes, job)
+                    if stop.wait(deadline.allowance(.5)):
+                        raise ToolError("Đã dừng máy này")
+        # A WebView can report a button as visible even when the IME covers it.
+        if state.morelogin_country_fallback and _keyboard_visible(phone, deadline):
+            timeout = max(1, math.ceil(min(6, deadline.remaining())))
+            cloud_adb(phone, "shell", "input", "keyevent", "KEYCODE_BACK", timeout=timeout)
+            if stop.wait(deadline.allowance(0.4)):
+                raise ToolError("Đã dừng máy này")
+            nodes = _registration_nodes(phone, deadline, stop)
+            if _at_or_after(nodes, "NEW_ACCOUNT"):
+                return
+            if screen(nodes) != "IDENTIFIER" or not _has(nodes, "US +1"):
+                raise ToolError("Máy này chưa xác nhận số điện thoại US +1")
+            _check_summary(nodes, job)
+        try:
+            button = _button(nodes, "Continue")
+        except _ActionNotResolved:
+            if not state.morelogin_country_fallback:
+                raise
+            # Some WebViews omit the action from their accessibility tree.
+            # Recheck the same phone, country and number on the fresh image.
+            nodes = _read_login_sms_visual(phone, deadline, stop)
+            if screen(nodes) != "IDENTIFIER" or not _has(nodes, "US +1"):
+                raise _ActionNotResolved("b7: ảnh chưa xác nhận form số US +1")
+            _check_summary(nodes, job)
+            button = _button(nodes, "Continue")
+        if state.morelogin_country_fallback:
+            state.morelogin_b7_continue_sent = True
+            state.morelogin_b7_continue_attempts += 1
+        _tap_for_transition(phone, button, deadline)
+        try:
+            _wait_screen(phone, {"NEW_ACCOUNT", "CREATE_FORM", "WHATSAPP", "SMS"},
+                         deadline, stop, max_wait=20,
+                         timeout_message="Continue chưa chuyển màn; đọc lại máy này")
+        except _ScreenWaitExpired as exc:
+            if state.morelogin_country_fallback:
+                raise RecoverableStepError(
+                    "Continue đang chờ Amazon chuyển màn; đọc lại đúng máy") from exc
+            raise
 
     def proceed(job: RunJob, deadline: AttemptDeadline,
                 stop: threading.Event) -> None:
@@ -1384,30 +1758,52 @@ def build_common_steps(phone: CloudPhone,
             return
         if screen(nodes) != "CREATE_FORM" or job.account is None:
             raise ToolError("Máy này chưa ở form nhập tên")
+        password_required = _has(nodes, PASSWORD_FIELD)
         _check_summary(nodes, job)
-        nodes = _type_field(phone, NAME_FIELD, job.account.full_name,
-                            deadline, stop, nodes=nodes)
+        nodes = _type_name_field(phone, job.account.full_name,
+                                 deadline, stop, nodes=nodes, state=state)
+        # The saved form can predate typing: its Continue coordinates may now
+        # point at the keyboard. Hide an open IME, then locate the live button.
+        keyboard_hidden = False
+        if _keyboard_visible(phone, deadline):
+            timeout = max(1, math.ceil(min(6, deadline.remaining())))
+            cloud_adb(phone, "shell", "input", "keyevent", "KEYCODE_BACK", timeout=timeout)
+            if stop.wait(deadline.allowance(0.4)):
+                raise ToolError("Đã dừng máy này")
+            keyboard_hidden = True
+        nodes = _registration_nodes(phone, deadline, stop)
+        if _at_or_after(nodes, "WHATSAPP"):
+            return
+        if not keyboard_hidden and _keyboard_in_nodes(nodes):
+            timeout = max(1, math.ceil(min(6, deadline.remaining())))
+            cloud_adb(phone, "shell", "input", "keyevent", "KEYCODE_BACK", timeout=timeout)
+            if stop.wait(deadline.allowance(0.4)):
+                raise ToolError("Đã dừng máy này")
+            nodes = _registration_nodes(phone, deadline, stop)
+            if _at_or_after(nodes, "WHATSAPP"):
+                return
         if screen(nodes) != "CREATE_FORM":
             raise ToolError("Amazon không còn ở form nhập tên")
-        try:
-            button = _form_action(phone, nodes, "Continue", _field(nodes, NAME_FIELD), deadline)
-        except _ActionNotResolved:
-            timeout = max(1, math.ceil(min(6, deadline.remaining())))
-            ime = cloud_adb(phone, "shell", "dumpsys", "input_method", timeout=timeout)
-            if re.search(r"\bmInputShown=true\b", ime.stdout):
+        password_required = password_required or _has(nodes, PASSWORD_FIELD)
+        action_field = _name_field(nodes)
+        if password_required:
+            if not _has(nodes, PASSWORD_FIELD):
+                raise ToolError("Không còn thấy ô mật khẩu; kiểm tra máy này trước khi tiếp tục")
+            _type_optional_password(phone, job.account.password, deadline, stop,
+                                    nodes=nodes, state=state)
+            if _keyboard_visible(phone, deadline):
+                timeout = max(1, math.ceil(min(6, deadline.remaining())))
                 cloud_adb(phone, "shell", "input", "keyevent", "KEYCODE_BACK", timeout=timeout)
-                nodes = _read_nodes(phone, deadline, stop)
-                if screen(nodes) != "CREATE_FORM":
-                    raise ToolError("Amazon đã rời form nhập tên sau khi đóng bàn phím")
-                _check_summary(nodes, job)
-            else:
-                raise
-            field = _field(nodes, NAME_FIELD)
-            if field.get("text", "") != job.account.full_name:
-                raise ToolError("Chưa xác nhận được tên trên form")
-            button = _form_action(phone, nodes, "Continue", field, deadline)
+                if stop.wait(deadline.allowance(0.4)):
+                    raise ToolError("Đã dừng máy này")
+            nodes = _registration_nodes(phone, deadline, stop)
+            if screen(nodes) != "CREATE_FORM":
+                raise ToolError("Amazon không còn ở form nhập tên")
+            action_field = _field(nodes, PASSWORD_FIELD)
+        button = _form_action(phone, nodes, "Continue", action_field, deadline)
         _tap_for_transition(phone, button, deadline)
-        _wait_screen(phone, {"WHATSAPP", "SMS"}, deadline, stop)
+        _wait_screen(phone, {"WHATSAPP", "SMS"}, deadline, stop, max_wait=12,
+                     timeout_message="Continue chưa chuyển màn; tự đọc lại b9")
 
     def send_sms(job: RunJob, deadline: AttemptDeadline,
                  stop: threading.Event) -> None:
@@ -1633,7 +2029,7 @@ def build_common_steps(phone: CloudPhone,
     final_action = {"login": finish_login, "create": finish_create,
                     "auto": finish_auto}[mode]
 
-    return (
+    steps = (
         PostMenuStep("b4 Sign In", sign_in),
         PostMenuStep("b4a chạm ô SĐT", focus_phone),
         PostMenuStep("b5 nhập SĐT", phone_number),
@@ -1644,6 +2040,9 @@ def build_common_steps(phone: CloudPhone,
         PostMenuStep("b10 Send code by SMS", send_sms),
         PostMenuStep("b11a chạm ô OTP", focus_otp),
         PostMenuStep("b11 nhập OTP", enter_otp),
-        PostMenuStep(FINAL_SMS_STEP, final_action,
-                     within_attempt=False),
     )
+    if mode == "login" and state.two_fa_enabled:
+        from .two_fa import build_login_two_fa_checkpoint
+        steps += (build_login_two_fa_checkpoint(),)
+    return steps + (PostMenuStep(FINAL_SMS_STEP, final_action,
+                                 within_attempt=False),)

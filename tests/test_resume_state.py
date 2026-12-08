@@ -1,11 +1,13 @@
 from worker_helpers import on_worker
 from contextlib import nullcontext
+from io import BytesIO
 import queue
 import sys
 import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from PIL import Image, ImageDraw
 
 from amazon_android.cloud import CloudPhone
 from amazon_android.desktop import Window
@@ -13,7 +15,7 @@ from amazon_android.post_menu import AttemptDeadline, PostMenuSession, PostMenuS
 from amazon_android.q1_flow import build_q1_steps
 from amazon_android.q2_flow import build_q2_steps
 from amazon_android.runner import AccountData, RunJob
-from amazon_android.settings import AppSettings
+from amazon_android.settings import AppSettings, CHANGE_US_FROM_START
 from amazon_android.random_prefix import build_random_steps
 from amazon_android.account_flow import resume_common_index
 
@@ -191,6 +193,46 @@ class ResumeRegistrationStateTests(unittest.TestCase):
     def test_resume_rewind_keeps_sms_and_create_markers(self):
         self._run_reconcile(changed_serial=False, target=0)
 
+    def test_change_us_continue_reads_current_screen_before_running_step(self):
+        state = RegistrationState(flow_mode=CHANGE_US_FROM_START)
+        session = PostMenuSession('batch', 0, 'q1', next_step=0, state='PAUSED',
+                                  bound_serial='127.0.0.1:5001', registration=state)
+        called = []
+        steps = tuple(PostMenuStep(f'b{i} action', lambda *_, n=i: called.append(n))
+                      for i in (1, 2, 3))
+        self.window.post_menu_step_factories = {}
+        self.window.post_menu_steps[0] = steps
+        with patch('amazon_android.desktop.resume_change_us_index', return_value=2) as resume, \
+             patch('amazon_android.desktop.build_change_us_steps', return_value=steps), \
+             patch('amazon_android.isolated_reader.phone_reader', return_value=nullcontext()):
+            on_worker(self.window._run_post_menu, session, self.job, steps, threading.Event())
+        resume.assert_called_once()
+        self.assertEqual(called, [3])
+        self.assertEqual(session.state, 'DONE')
+
+    def test_otp_browser_offer_occurs_only_after_screen_is_read(self):
+        for needs_code in (True, False):
+            with self.subTest(needs_code=needs_code):
+                state = RegistrationState(flow_mode='create')
+                session = PostMenuSession('batch', 0, 'q1', state='PAUSED',
+                    bound_serial='127.0.0.1:5001', registration=state,
+                    last_error='b11 nhập OTP: Không đọc được OTP bằng trình duyệt')
+                called = []
+                steps = (PostMenuStep('b11 nhập OTP', lambda *_: called.append('otp')),)
+                self.window.post_menu_step_factories = {0: build_random_steps}
+                self.window.post_menu_steps[0] = steps
+                def reconcile(*_args):
+                    state.resume_sms_needs_code = needs_code
+                    return 0
+                with patch('amazon_android.desktop.resume_common_index', side_effect=reconcile) as read, \
+                     patch('amazon_android.isolated_reader.phone_reader', return_value=nullcontext()):
+                    on_worker(self.window._run_post_menu, session, self.job, steps, threading.Event())
+                read.assert_called_once()
+                self.assertEqual(session.state, 'PAUSED' if needs_code else 'DONE')
+                self.assertEqual(called, [] if needs_code else ['otp'])
+                if needs_code:
+                    self.assertIn('Màn SMS vẫn chờ mã', session.last_error)
+
     def test_manual_otp_repair_continues_with_confirmation_and_tail_for_both_modes(self):
         for mode in ('create', 'login'):
             with self.subTest(mode=mode):
@@ -282,6 +324,36 @@ class ResumeRegistrationStateTests(unittest.TestCase):
         self.assertTrue(state.create_flow_seen)
         self.assertFalse(state.login_jump_seen)
 
+    def test_resume_sms_recognizes_manual_code_before_offering_browser(self):
+        state = RegistrationState(flow_mode='create')
+        phone = CloudPhone('127.0.0.1:5001')
+        steps = build_random_steps(phone, lambda _: None, registration=state)
+        current = next(i for i, step in enumerate(steps) if step.name == 'b11 nhập OTP')
+        field = {'text': '222222', 'class': 'android.widget.EditText',
+                 'bounds': '[20,150][300,190]'}
+        sms = [{'text': label, 'bounds': f'[20,{i*45}][330,{i*45+40}]'} for i, label in
+               enumerate(('Verify mobile number', 'Enter security code', self.job.account.phone,
+                          'Create your Amazon account'))] + [field]
+        with patch('amazon_android.account_flow._read_nodes', return_value=sms):
+            target = resume_common_index(phone, steps, current, AttemptDeadline(None),
+                                         threading.Event(), state, self.job)
+        self.assertEqual(steps[target].name, 'b11b hoàn tất xác minh SMS')
+        self.assertEqual(state.code, '222222')
+        self.assertFalse(state.resume_sms_needs_code)
+
+    def test_resume_sms_without_manual_code_marks_browser_fallback_needed(self):
+        state = RegistrationState(flow_mode='create')
+        phone = CloudPhone('127.0.0.1:5001')
+        steps = build_random_steps(phone, lambda _: None, registration=state)
+        current = next(i for i, step in enumerate(steps) if step.name == 'b11 nhập OTP')
+        sms = [{'text': label, 'bounds': f'[20,{i*45}][330,{i*45+40}]'} for i, label in
+               enumerate(('Verify mobile number', 'Enter security code', self.job.account.phone,
+                          'Create your Amazon account'))]
+        with patch('amazon_android.account_flow._read_nodes', return_value=sms):
+            resume_common_index(phone, steps, current, AttemptDeadline(None),
+                                threading.Event(), state, self.job)
+        self.assertTrue(state.resume_sms_needs_code)
+
     def test_manual_resume_rejects_different_phone_row_before_advancing(self):
         from amazon_android.core import ToolError
         from amazon_android.post_menu import AttemptDeadline
@@ -308,6 +380,45 @@ class ResumeRegistrationStateTests(unittest.TestCase):
         self.assertEqual(session.next_step, 0)
         self.assertEqual(called, [])
 
+    def test_resume_prefix_uses_manually_reached_verified_sms_screen(self):
+        state = RegistrationState(flow_mode='create')
+        phone = CloudPhone('127.0.0.1:5001')
+        steps = tuple(PostMenuStep(f'b{n} {label}', lambda *_: None) for n, label in (
+            (1, 'ngẫu nhiên'), (2, 'ngẫu nhiên'), (3, 'ngẫu nhiên'), (4, 'Sign In'),
+            (10, 'Send code by SMS'), (11, 'nhập OTP')))
+        sms = [{'text': label, 'bounds': f'[20,{i*45}][330,{i*45+40}]'}
+               for i, label in enumerate(('Verify mobile number', 'Enter security code',
+                                           self.job.account.phone, 'Create your Amazon account'))]
+        with patch('amazon_android.account_flow._read_nodes', return_value=sms):
+            target = resume_common_index(phone, steps, 0, AttemptDeadline(None),
+                                         threading.Event(), state, self.job)
+        self.assertEqual(steps[target].name, 'b10 Send code by SMS')
+        self.assertEqual(state.prefix_completed, {1, 2, 3})
+        session = PostMenuSession('batch', 0, 'q1', state='PAUSED', registration=state)
+        session.run(self.job, steps, lambda *_: None, threading.Event(),
+                    reconcile=lambda *_: (target, steps))
+        self.assertEqual(session.state, 'DONE')
+
+    def test_resume_tail_adopts_manually_reached_marketplace_settings(self):
+        state = RegistrationState(flow_mode='create')
+        phone = CloudPhone('127.0.0.1:5001')
+        steps = tuple(PostMenuStep(f'b{n} step', lambda *_: None)
+                      for n in range(12, 23))
+        nodes = [{'text': label, 'bounds': f'[20,{i*50}][300,{i*50+30}]'} for i, label in
+                 enumerate(('Country/Region and Language', 'Country/Region:',
+                            'United States', 'Language', 'Done'))]
+        with patch('amazon_android.marketplace_flow._read', return_value=nodes):
+            target = resume_common_index(phone, steps, 2, AttemptDeadline(None),
+                                         threading.Event(), state, self.job)
+        self.assertEqual(steps[target].name, 'b21 step')
+        self.assertEqual(state.tail_completed, {12, 13, 14, 15})
+        self.assertEqual(state.marketplace_completed, {16, 17, 18, 19, 20})
+        session = PostMenuSession('batch', 0, 'q1', next_step=2, state='PAUSED',
+                                  registration=state)
+        session.run(self.job, steps, lambda *_: None, threading.Event(),
+                    reconcile=lambda *_: (target, steps))
+        self.assertEqual(session.state, 'DONE')
+
     def test_paused_b37_resumes_same_step_without_registration_read(self):
         phone = CloudPhone('127.0.0.1:5001')
         state = RegistrationState(flow_mode='create',
@@ -327,6 +438,57 @@ class ResumeRegistrationStateTests(unittest.TestCase):
         self.assertEqual(called, ['b37'])
         self.assertEqual(session.state, 'DONE')
         self.assertEqual(state.reload_completed, {32, 33, 34, 36})
+
+    def test_resume_marketplace_adopts_manually_selected_us_on_this_phone(self):
+        phone = CloudPhone('127.0.0.1:5001')
+        state = RegistrationState(flow_mode='create', tail_completed={12, 13, 14, 15})
+        steps = tuple(PostMenuStep(f'b{n} step', lambda *_: None) for n in range(16, 23))
+        nodes = [{'text': label, 'bounds': f'[20,{i*50}][300,{i*50+30}]'} for i, label in
+                 enumerate(('Country/Region and Language', 'Country/Region:',
+                            'United States', 'Language', 'English', 'Done'))]
+        with patch('amazon_android.marketplace_flow._read', return_value=nodes):
+            target = resume_common_index(phone, steps, 1, AttemptDeadline(None),
+                                         threading.Event(), state, self.job)
+        self.assertEqual(steps[target].name, 'b21 step')
+        self.assertEqual(state.marketplace_completed, {16, 17, 18, 19, 20})
+        session = PostMenuSession('batch', 0, 'q1', next_step=1, state='PAUSED',
+                                  registration=state)
+        session.run(self.job, steps, lambda *_: None, threading.Event(),
+                    reconcile=lambda *_: (target, steps))
+        self.assertEqual(session.state, 'DONE')
+
+    def test_resume_marketplace_rewinds_when_user_reopens_country_list(self):
+        phone = CloudPhone('127.0.0.1:5001')
+        state = RegistrationState(flow_mode='create',
+                                  marketplace_completed={16, 17, 18, 19, 20},
+                                  marketplace_done_sent=True)
+        steps = tuple(PostMenuStep(f'b{n} step', lambda *_: None) for n in range(16, 23))
+        nodes = [{'text': label, 'bounds': f'[20,{i*50}][300,{i*50+30}]'} for i, label in
+                 enumerate(('Countries/regions available in English', 'United States', 'Canada'))]
+        with patch('amazon_android.marketplace_flow._read', return_value=nodes):
+            target = resume_common_index(phone, steps, 5, AttemptDeadline(None),
+                                         threading.Event(), state, self.job)
+        self.assertEqual(steps[target].name, 'b20 step')
+        self.assertEqual(state.marketplace_completed, {16, 17, 18, 19})
+        self.assertFalse(state.marketplace_done_sent)
+
+    def test_all_twelve_phones_reconcile_marketplace_independently(self):
+        steps = tuple(PostMenuStep(f'b{n} step', lambda *_: None) for n in range(16, 23))
+        nodes = [{'text': label, 'bounds': f'[20,{i*50}][300,{i*50+30}]'} for i, label in
+                 enumerate(('Country/Region and Language', 'Country/Region:',
+                            'United States', 'Language', 'Done'))]
+        states = [RegistrationState(flow_mode='create') for _ in range(12)]
+        with patch('amazon_android.marketplace_flow._read', return_value=nodes) as read:
+            for index, state in enumerate(states):
+                phone = CloudPhone(f'127.0.0.1:{5001 + index}')
+                target = resume_common_index(phone, steps, 1, AttemptDeadline(None),
+                                             threading.Event(), state, self.job)
+                self.assertEqual(target, 5)
+        self.assertEqual([call.args[0].serial for call in read.call_args_list],
+                         [f'127.0.0.1:{5001+i}' for i in range(12)])
+        self.assertEqual(len({id(state.marketplace_completed) for state in states}), 12)
+        self.assertTrue(all(state.marketplace_completed == {16, 17, 18, 19, 20}
+                            for state in states))
 
     def test_resume_adopts_manually_opened_card_form(self):
         phone = CloudPhone('127.0.0.1:5001')
@@ -350,6 +512,38 @@ class ResumeRegistrationStateTests(unittest.TestCase):
         self.assertEqual(called, [38, 39])
         self.assertEqual(state.create_address_completed, {27, 28, 29, 30, 31})
         self.assertEqual(state.reload_completed, {32, 33, 34, 36, 37})
+
+    def test_resume_adopts_matching_card_fields_entered_manually(self):
+        phone = CloudPhone('127.0.0.1:5001')
+        state = RegistrationState(flow_mode='create')
+        account = AccountData('12025550123', 'Example User', 'Password!',
+                              'https://example.test/otp', '4000000000000001|12|2030')
+        job = RunJob(0, 'batch', None, account=account)
+        steps = tuple(PostMenuStep(f'b{n} action', lambda *_: None) for n in (37, 38, 39))
+        values = (('Card number', 100), ('•••• 0001', 140),
+                  ('Expiration date', 200), ('12/30', 240),
+                  ('Name on card', 300), ('Example User', 340), ('Add and continue', 400))
+        nodes = [{'text': text, 'bounds': f'[20,{y}][300,{y+30}]'} for text, y in values]
+        with patch('amazon_android.marketplace_flow._read_text_region', return_value=nodes):
+            target = resume_common_index(phone, steps, 0, AttemptDeadline(None),
+                                         threading.Event(), state, job)
+        self.assertEqual(steps[target].name, 'b38 action')
+        self.assertEqual(state.reload_card_fields_sent, {0, 1, 2})
+
+    def test_resume_does_not_assume_an_unmasked_four_digit_card_is_complete(self):
+        phone = CloudPhone('127.0.0.1:5001')
+        state = RegistrationState(flow_mode='create')
+        account = AccountData('12025550123', 'Example User', 'Password!',
+                              'https://example.test/otp', '4000000000000001|12|2030')
+        job = RunJob(0, 'batch', None, account=account)
+        steps = (PostMenuStep('b38 action', lambda *_: None),)
+        values = (('Card number', 100), ('0001', 140), ('Expiration date', 200),
+                  ('Name on card', 300))
+        nodes = [{'text': text, 'bounds': f'[20,{y}][300,{y+30}]'} for text, y in values]
+        with patch('amazon_android.marketplace_flow._read_text_region', return_value=nodes):
+            resume_common_index(phone, steps, 0, AttemptDeadline(None),
+                                threading.Event(), state, job)
+        self.assertEqual(state.reload_card_fields_sent, set())
 
     def test_login_card_only_continue_adopts_manually_opened_card_form(self):
         phone = CloudPhone('127.0.0.1:5001')
@@ -390,6 +584,95 @@ class ResumeRegistrationStateTests(unittest.TestCase):
         self.assertTrue(state.create_address_prefix_sent)
         self.assertEqual(state.create_address_prefix, '3654')
 
+    def test_resume_b28_clears_stale_selected_marker_when_street_is_blank(self):
+        phone = CloudPhone('127.0.0.1:5001')
+        state = RegistrationState(flow_mode='create', create_address_prefix='3654',
+                                  create_address_prefix_sent=True,
+                                  create_address_prefix_sent_at=123,
+                                  create_address_suggestion_tapped_at=124)
+        steps = (PostMenuStep('b28 action', lambda *_: None),)
+        nodes = [{'text': 'Street address', 'bounds': '[20,100][300,130]'},
+                 {'text': 'Street address or P.O. Box', 'bounds': '[20,145][300,175]'},
+                 {'text': 'Unit or suite number', 'bounds': '[20,220][300,250]'}]
+        with patch('amazon_android.marketplace_flow._read_text_region', return_value=nodes):
+            target = resume_common_index(phone, steps, 0, AttemptDeadline(None),
+                                         threading.Event(), state, self.job)
+        self.assertEqual(target, 0)
+        self.assertIsNone(state.create_address_suggestion_tapped_at)
+        self.assertEqual(state.create_address_prefix_sent_at, 0)
+
+    def test_resume_payment_rewinds_to_address_form_when_user_returns_there(self):
+        phone = CloudPhone('127.0.0.1:5001')
+        state = RegistrationState(flow_mode='create', create_address_completed=set(range(23, 32)),
+                                  create_address_suggestion_tapped_at=1,
+                                  reload_completed={32, 33, 34, 36})
+        steps = tuple(PostMenuStep(f'b{n} action', lambda *_: None)
+                      for n in (27, 28, 29, 30, 31, 32, 33, 34, 36, 37, 38))
+        nodes = [{'text': 'Street address', 'bounds': '[20,100][300,130]'},
+                 {'text': 'Street address or P.O. Box', 'bounds': '[20,145][300,175]'}]
+        with patch('amazon_android.marketplace_flow._read_text_region', return_value=nodes):
+            target = resume_common_index(phone, steps, 9, AttemptDeadline(None),
+                                         threading.Event(), state, self.job)
+        self.assertEqual(steps[target].name, 'b28 action')
+        self.assertEqual(state.create_address_completed, set(range(23, 28)))
+        self.assertEqual(state.reload_completed, set())
+        self.assertIsNone(state.create_address_suggestion_tapped_at)
+
+    def test_resume_detects_manually_selected_address_and_checked_default(self):
+        phone = CloudPhone('127.0.0.1:5001')
+        state = RegistrationState(flow_mode='create')
+        steps = tuple(PostMenuStep(f'b{n} action', lambda *_: None) for n in (27, 28, 29, 30))
+        label = {'text': 'Make this my default address', 'bounds': '[60,400][300,430]',
+                 'vision': 'true'}
+        nodes = [label, {'text': '98103', 'bounds': '[20,220][120,250]', 'vision': 'true'}]
+        image = Image.new('RGB', (400, 600), 'white')
+        ImageDraw.Draw(image).rectangle((33, 407, 49, 423), fill='#0082ba')
+        raw = BytesIO(); image.save(raw, format='PNG')
+        with patch('amazon_android.marketplace_flow._read_text_region', return_value=nodes), \
+             patch('amazon_android.account_flow.cloud_screenshot', return_value=raw.getvalue()):
+            target = resume_common_index(phone, steps, 0, AttemptDeadline(None),
+                                         threading.Event(), state, self.job)
+        self.assertEqual(steps[target].name, 'b30 action')
+        self.assertEqual(state.create_address_completed, {27, 28, 29})
+
+    def test_resume_from_random_step_adopts_manually_selected_address_form(self):
+        phone = CloudPhone('127.0.0.1:5001')
+        state = RegistrationState(flow_mode='create')
+        names = ['b1 browse', 'b2 browse', 'b3 browse', 'b4 Sign In', 'b4a focus',
+                 'b11 enter', 'b11a focus', 'b11b confirm'] + [
+                     f'b{number} action' for number in range(12, 31)]
+        steps = tuple(PostMenuStep(name, lambda *_: None) for name in names)
+        nodes = [{'text': 'Make this my default address', 'bounds': '[60,400][300,430]'},
+                 {'text': '98103', 'bounds': '[20,220][120,250]'}]
+        with patch('amazon_android.marketplace_flow._read_text_region', return_value=nodes):
+            target = resume_common_index(phone, steps, 0, AttemptDeadline(None),
+                                         threading.Event(), state, self.job)
+        self.assertEqual(steps[target].name, 'b29 action')
+        self.assertEqual(state.prefix_completed, {1, 2, 3})
+        self.assertEqual(state.tail_completed, {12, 13, 14, 15})
+        self.assertEqual(state.marketplace_completed, set(range(16, 23)))
+        self.assertEqual(state.create_address_completed, set(range(23, 29)))
+        session = PostMenuSession('batch', 0, 'q1', state='PAUSED', registration=state)
+        session.run(self.job, steps, lambda *_: None, threading.Event(),
+                    reconcile=lambda *_: (target, steps))
+        self.assertEqual(session.state, 'DONE')
+
+    def test_resume_suffixed_otp_step_adopts_manually_opened_address(self):
+        phone = CloudPhone('127.0.0.1:5001')
+        state = RegistrationState(flow_mode='create')
+        steps = tuple(PostMenuStep(name, lambda *_: None) for name in
+                      ('b11a focus', 'b11b confirm', 'b12 menu', 'b13 browse',
+                       'b14 browse', 'b15 browse', 'b16 account', 'b17 locale',
+                       'b18 settings', 'b19 find US', 'b20 select US', 'b21 Done',
+                       'b22 account', 'b23 Account', 'b24 address', 'b25 open',
+                       'b26 add address', 'b27 manual', 'b28 street', 'b29 checkbox'))
+        nodes = [{'text': 'Street address', 'bounds': '[20,100][300,130]'},
+                 {'text': 'Street address or P.O. Box', 'bounds': '[20,145][300,175]'}]
+        with patch('amazon_android.marketplace_flow._read_text_region', return_value=nodes):
+            target = resume_common_index(phone, steps, 0, AttemptDeadline(None),
+                                         threading.Event(), state, self.job)
+        self.assertEqual(steps[target].name, 'b28 street')
+
     def test_resume_b31_accepts_account_screen_after_manual_tab(self):
         phone = CloudPhone('127.0.0.1:5001')
         state = RegistrationState(flow_mode='create')
@@ -418,6 +701,90 @@ class ResumeRegistrationStateTests(unittest.TestCase):
                                         threading.Event(), state, self.job)
         self.assertEqual(steps[target].name, 'b7 Continue')
 
+
+    def test_before_b1_uses_direct_screen_after_limited_read_failures(self):
+        from amazon_android import account_flow
+        phone = CloudPhone('127.0.0.1:5001')
+        state = RegistrationState(flow_mode='create')
+        steps = (PostMenuStep('b1 random', lambda *_: None),
+                 PostMenuStep('b4 Sign In', lambda *_: None))
+        stop = threading.Event()
+        with patch.object(account_flow, '_read_nodes_once',
+                          side_effect=account_flow._UiReadIncomplete('read failed')) as read, \
+             patch.object(account_flow, '_read_visual_nodes', return_value=[]) as visual, \
+             patch.object(stop, 'wait', return_value=False):
+            result = resume_common_index(phone, steps, 0, AttemptDeadline(None),
+                                         stop, state, self.job)
+        self.assertEqual(result, 0)
+        self.assertEqual(read.call_count, 3)
+        self.assertEqual(visual.call_count, 1)
+        self.assertEqual(visual.call_args.args[0], phone)
+        self.assertFalse(state.prefix_completed)
+
+    def test_before_b1_reports_unreadable_screen_after_fallback_fails(self):
+        from amazon_android import account_flow
+        from amazon_android.core import ToolError
+        phone = CloudPhone('127.0.0.1:5001')
+        state = RegistrationState(flow_mode='create')
+        steps = (PostMenuStep('b1 random', lambda *_: None),
+                 PostMenuStep('b4 Sign In', lambda *_: None))
+        stop = threading.Event()
+        with patch.object(account_flow, '_read_nodes_once',
+                          side_effect=account_flow._UiReadIncomplete('read failed')) as read, \
+             patch.object(account_flow, '_read_visual_nodes',
+                          side_effect=account_flow._UiReadIncomplete('image failed')), \
+             patch.object(stop, 'wait', return_value=False):
+            with self.assertRaisesRegex(ToolError, 'trước b1'):
+                resume_common_index(phone, steps, 0, AttemptDeadline(None),
+                                    stop, state, self.job)
+        self.assertEqual(read.call_count, 3)
+        self.assertFalse(state.prefix_completed)
+
+    def test_before_b1_uses_direct_screen_after_timed_out_reader(self):
+        from subprocess import TimeoutExpired
+        from amazon_android import account_flow
+        from amazon_android.core import ToolError
+        phone = CloudPhone('127.0.0.1:5001')
+        state = RegistrationState(flow_mode='create')
+        steps = (PostMenuStep('b1 random', lambda *_: None),
+                 PostMenuStep('b4 Sign In', lambda *_: None))
+        error = ToolError('read timed out')
+        error.__cause__ = TimeoutExpired('read', 1)
+        stop = threading.Event()
+        with patch.object(account_flow, '_read_nodes_once', side_effect=error) as read, \
+             patch.object(account_flow, '_read_visual_nodes', return_value=[]) as visual, \
+             patch.object(stop, 'wait', return_value=False):
+            result = resume_common_index(phone, steps, 0, AttemptDeadline(None),
+                                         stop, state, self.job)
+        self.assertEqual(result, 0)
+        self.assertEqual(read.call_count, 3)
+        visual.assert_called_once()
+
+    def test_resume_b26_address_list_with_existing_addresses_does_not_skip(self):
+        phone = CloudPhone('127.0.0.1:5001')
+        state = RegistrationState(flow_mode='create', create_address_completed={23, 24, 25})
+        steps = tuple(PostMenuStep(f'b{n} action', lambda *_: None)
+                      for n in (26, 27, 28, 29, 30, 31))
+        nodes = [{'text': text, 'bounds': f'[20,{i*50}][300,{i*50+30}]'}
+                 for i, text in enumerate(('Your Addresses', 'Add a new address',
+                                           'Personal Addresses'))]
+        with patch('amazon_android.marketplace_flow._read_text_region', return_value=nodes):
+            target = resume_common_index(phone, steps, 0, AttemptDeadline(None),
+                                         threading.Event(), state, self.job)
+        self.assertEqual(target, 0)
+        self.assertEqual(state.create_address_completed, {23, 24, 25})
+
+    def test_resume_b26_adopts_manual_next_screen(self):
+        phone = CloudPhone('127.0.0.1:5001')
+        state = RegistrationState(flow_mode='create', create_address_completed={23, 24, 25})
+        steps = tuple(PostMenuStep(f'b{n} action', lambda *_: None)
+                      for n in (26, 27, 28))
+        nodes = [{'text': 'Enter an address manually', 'bounds': '[20,600][300,630]'}]
+        with patch('amazon_android.marketplace_flow._read_text_region', return_value=nodes):
+            target = resume_common_index(phone, steps, 0, AttemptDeadline(None),
+                                         threading.Event(), state, self.job)
+        self.assertEqual(target, 1)
+        self.assertIn(26, state.create_address_completed)
 
 if __name__ == "__main__":
     unittest.main()

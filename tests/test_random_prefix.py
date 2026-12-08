@@ -464,13 +464,60 @@ class RandomPrefixTests(unittest.TestCase):
              patch.object(random_prefix, '_scroll_up') as scroll, \
              patch.object(random_prefix, '_tap') as tap, \
              patch.object(self.stop, 'wait', return_value=False):
-            with self.assertRaisesRegex(ToolError, 'b14: chưa thấy mục mới'):
+            with self.assertRaisesRegex(RecoverableStepError, 'b14: chưa đọc được mục'):
                 random_prefix.build_tail_steps(self.phone, state)[2].action(
                     self.job, self.deadline, self.stop)
         self.assertNotIn(14, state.tail_completed)
         self.assertNotIn(14, state.tail_choices)
         self.assertEqual(scroll.call_count, 2)
         tap.assert_not_called()
+
+    def test_b15_reuses_completed_choice_when_no_new_menu_item_is_visible(self):
+        state = RegistrationState(login_verify_pressed=True, tail_completed={12, 13, 14},
+                                  tail_choices={13: 'cats', 14: 'dogs'},
+                                  tail_attempted={'cats', 'dogs'})
+        menu = [{'text': 'Shop by Category', 'bounds': '[30,100][250,130]'},
+                {'text': 'Cats', 'bounds': '[55,150][120,180]'}]
+        with patch.object(random_prefix, '_read_nodes', return_value=menu), \
+             patch.object(random_prefix, '_read_visual_nodes', return_value=menu), \
+             patch.object(random_prefix, '_scroll_up'), \
+             patch.object(random_prefix, '_tap') as tap, \
+             patch.object(self.stop, 'wait', return_value=False):
+            random_prefix.build_tail_steps(self.phone, state)[3].action(
+                self.job, self.deadline, self.stop)
+        self.assertEqual(state.tail_choices[15], 'cats')
+        self.assertIn(15, state.tail_completed)
+        tap.assert_called_once_with(self.phone, menu[1], self.deadline)
+
+    def test_random_tail_never_repeats_an_unconfirmed_tap(self):
+        state = RegistrationState(login_verify_pressed=True, tail_attempted={'cats'})
+        menu = [{'text': 'Shop by Category', 'bounds': '[30,100][250,130]'},
+                {'text': 'Cats', 'bounds': '[55,150][120,180]'}]
+        self.assertEqual(random_prefix._tail_candidates(
+            menu, state, allow_completed_repeat=True), {})
+
+    def test_b15_retries_automatically_when_menu_has_not_loaded(self):
+        session = PostMenuSession('batch', 0, 'q1')
+        session.registration.login_verify_pressed = True
+        session.registration.tail_completed = {12, 13, 14}
+        session.registration.tail_choices = {13: 'cats', 14: 'dogs'}
+        session.registration.tail_attempted = {'cats', 'dogs'}
+        empty = [{'text': 'Shop by Category', 'bounds': '[30,100][250,130]'}]
+        menu = empty + [{'text': 'Books', 'bounds': '[55,150][120,180]'}]
+        reads = iter([empty, empty, empty, menu, menu])
+        stop = Mock(is_set=Mock(return_value=False), wait=Mock(return_value=False))
+        events = []
+        with patch.object(random_prefix, '_read_nodes', side_effect=lambda *_a, **_k: next(reads)), \
+             patch.object(random_prefix, '_read_visual_nodes', return_value=empty), \
+             patch.object(random_prefix, '_scroll_up'), \
+             patch.object(random_prefix, 'wait_until'), \
+             patch.object(random_prefix, '_tap') as tap:
+            step = random_prefix.build_tail_steps(self.phone, session.registration)[3]
+            session.run(self.job, (step,), lambda *event: events.append(event), stop)
+        self.assertEqual(session.state, 'DONE', session.last_error)
+        self.assertEqual(session.registration.tail_choices[15], 'books')
+        self.assertTrue(any('tự đọc lại' in event[1] for event in events))
+        tap.assert_called_once()
 
     def test_b13_reads_list_menu_image_when_native_has_only_heading(self):
         state = RegistrationState(login_verify_pressed=True)
@@ -773,7 +820,9 @@ class RandomPrefixTests(unittest.TestCase):
         b13 = next(i for i, step in enumerate(steps)
                    if step.name.startswith('b13 '))
         with patch('amazon_android.account_flow._read_nodes',
-                   side_effect=AssertionError('should not scan SMS')):
+                   side_effect=AssertionError('should not scan SMS')), \
+             patch('amazon_android.marketplace_flow._read', return_value=[
+                 {'text': 'Shop by category', 'bounds': '[10,10][330,40]'}]):
             self.assertEqual(resume_common_index(self.phone, steps, b13,
                                                  self.deadline, self.stop,
                                                  state), b13)
@@ -837,8 +886,8 @@ class RandomPrefixTests(unittest.TestCase):
             steps[3].action(self.job, self.deadline, self.stop)
         self.assertEqual(state.prefix_completed, {1, 2, 3})
         self.assertEqual(state.prefix_attempted, {"cats", "dogs", "pets"})
-        self.assertEqual(sum(call.args == (6,) for call in wait.call_args_list), 2)
-        self.assertEqual(sum(call.args == (10,) for call in wait.call_args_list), 1)
+        self.assertEqual(sum(call.args == (11,) for call in wait.call_args_list), 2)
+        self.assertEqual(sum(call.args == (15,) for call in wait.call_args_list), 1)
         self.assertEqual(called, ["b4"])
         taps = [call.args for call in adb.call_args_list
                 if call.args[1:4] == ("shell", "input", "tap")]
@@ -1036,7 +1085,7 @@ class RandomPrefixTests(unittest.TestCase):
         tap.assert_not_called()
         adb.assert_called_once()
 
-    def test_prefix_opens_menu_then_views_each_random_tap_for_eight_to_ten_seconds(self):
+    def test_prefix_opens_menu_then_views_each_random_tap_for_thirteen_to_fifteen_seconds(self):
         state = RegistrationState()
         steps = random_prefix.build_random_steps(self.phone, lambda _: None,
                                                   registration=state)
@@ -1048,7 +1097,7 @@ class RandomPrefixTests(unittest.TestCase):
             steps[0].action(self.job, self.deadline, self.stop)
             steps[1].action(self.job, self.deadline, self.stop)
         delays = [call.args[0] for call in waited.call_args_list]
-        self.assertEqual(delays, [4.0, 6.0, 0.6, 4.0, 6.0])
+        self.assertEqual(delays, [4.0, 11.0, 0.6, 4.0, 11.0])
         self.assertEqual(state.prefix_completed, {1, 2})
 
     def test_prefix_waits_after_tap_then_scrolls_forward_once(self):
@@ -1076,7 +1125,7 @@ class RandomPrefixTests(unittest.TestCase):
         self.assertEqual([action[0] for action in actions],
                          ['tap', 'wait', 'swipe', 'wait'])
         self.assertEqual([action[1] for action in actions if action[0] == 'wait'],
-                         [4.0, 4.0])
+                         [4.0, 9.0])
         swipe = next(action[1] for action in actions if action[0] == 'swipe')
         self.assertGreater(int(swipe[4]), int(swipe[6]))
         self.assertEqual(state.prefix_completed, {1})
@@ -1382,11 +1431,13 @@ class RandomPrefixTests(unittest.TestCase):
         with patch.object(random_prefix, 'cloud_adb', side_effect=adb), \
              patch.object(random_prefix, '_restore_prefix_menu', return_value=[]), \
              patch.object(random_prefix.secrets, 'randbelow', return_value=0), \
-             patch.object(self.stop, 'wait', return_value=False):
+             patch.object(random_prefix.time, 'monotonic', return_value=100.0), \
+             patch.object(self.stop, 'wait', return_value=False) as waited:
             step.action(self.job, self.deadline, self.stop)
         self.assertIn(3, state.prefix_completed)
         self.assertNotIn(3, state.prefix_scroll_at)
         self.assertNotIn(3, state.prefix_view_scrolled)
+        waited.assert_called_once_with(13.0)
         self.assertFalse(any(command[:3] == ('shell', 'input', 'swipe')
                              for command in commands))
 

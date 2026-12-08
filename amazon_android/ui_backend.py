@@ -12,6 +12,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+import psutil
 
 from .cloud import CloudPhone, swarmote_adb_path, swarmote_tunnel_owner
 from .core import AMAZON_PACKAGE, ToolError
@@ -39,8 +40,18 @@ def ready(phone: CloudPhone) -> bool:
 
 
 def _connect(phone: CloudPhone):
-    if not swarmote_tunnel_owner(int(phone.serial.rsplit(":", 1)[1])):
-        raise ToolError("Tunnel không thuộc Swarmote")
+    port = int(phone.serial.rsplit(":", 1)[1])
+    trusted_relay = False
+    if phone.relay_owner_pid is not None:
+        try:
+            trusted_relay = any(c.status == psutil.CONN_LISTEN and c.laddr and
+                                c.laddr.ip == '127.0.0.1' and c.laddr.port == port and
+                                c.pid == phone.relay_owner_pid
+                                for c in psutil.net_connections(kind='tcp'))
+        except (psutil.Error, OSError):
+            pass
+    if not trusted_relay and not swarmote_tunnel_owner(port):
+        raise ToolError("Tunnel không thuộc máy đã xác nhận")
     # Do not let adbutils select its bundled ADB or a device automatically.
     with socket.create_connection(("127.0.0.1", 5037), timeout=2):
         pass
